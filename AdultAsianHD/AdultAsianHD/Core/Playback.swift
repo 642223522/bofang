@@ -226,6 +226,13 @@ enum PlaybackEngine {
             || line.referer?.isEmpty == false
     }
 
+    /// hls.js 能不能接这条线：Referer 是浏览器禁设头，hls.js 经 XHR 也发不出，
+    /// 带 Referer 的线绝不能进 hls.js；Cookie/自定义头 hls.js 经 xhrSetup /
+    /// withCredentials 能带上，分片需头（-12881）回退 hls.js 仍保留给这类线。
+    static func canHLSJSServe(_ line: PlayLine) -> Bool {
+        line.referer?.isEmpty ?? true
+    }
+
     /// 路由表（Q5：证据优先——内容事实 > URL 形态 > hint > 默认）。
     /// 内容事实（首响应状态、重定向落点、首字节签名）只有取过才知道，路由时
     /// 只能按形态 + hint 判；取过之后的内容事实记进账本/不匹配记录，下次同模块
@@ -783,7 +790,11 @@ final class PlayerViewModel: ObservableObject {
     /// 该线路实际走的引擎：有强制覆盖（回退/升级）用覆盖；否则先查路线记忆
     /// （同一模块+host+模板+hint 之前走通过的起手路线），没有才走路由表。
     private func engine(for line: PlayLine) -> PlayerEngine {
-        if let override = engineOverrides[line.url] {
+        // round #37 第 3 项补丁：旧覆盖可能是在修法前记的 .hlsjs；带头/签名/Referer
+        // 的线不能进 hls.js，覆盖也要按新规则重判（与下面路线记忆的守卫同一口径，
+        // 其它覆盖照常用）。
+        if let override = engineOverrides[line.url],
+           override != .hlsjs || !PlaybackEngine.needsIntercept(line) {
             return override
         }
         // 路线记忆（内容事实 rung）：之前同一模块+host+模板+hint 走通的起手路线，
@@ -1178,9 +1189,34 @@ final class PlayerViewModel: ObservableObject {
         // R3：任务存进 backupTask，只捕获 host/item/generation，await 之后
         // 才取 self；stop()/closeWebView() 取消它，关页后备线回来不再自动起播。）
         isBackupLoading = true
+        // 先取消上一轮的备线任务（再建新任务前清掉旧引用，防两个任务并跑；
+        // 今天 play() 入口已先取消+置 nil，这里是防未来入口漏清）。
+        backupTask?.cancel()
         backupTask = Task { [weak self] in
-            let backup = (try? await host.loadResource(link: item.link, title: item.title)) ?? []
-            guard !Task.isCancelled else { return }
+            // 备线加载独立 deadline（约 20s）：JS 承诺窗口约 30s 才截断，超时按空
+            // 备线走，复用下面同一套收尾（暂缓的失败照常补报）。
+            let backup = await withTaskGroup(of: [PlayLine].self) { group in
+                group.addTask { (try? await host.loadResource(link: item.link, title: item.title)) ?? [] }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                    return [PlayLine]()
+                }
+                let first = await group.next() ?? []
+                group.cancelAll()
+                return first
+            }
+            guard !Task.isCancelled else {
+                // 被取消时自己清旗标（今天四个取消点都同步清过，这是防未来漏清）；
+                // 只在代际没变时清，绝不碰新一轮的旗标。
+                guard let self else { return }
+                await MainActor.run {
+                    if self.playGeneration == generation {
+                        self.isBackupLoading = false
+                        self.deferredFailureReason = nil
+                    }
+                }
+                return
+            }
             guard let self else { return }
             await MainActor.run {
                 guard self.playGeneration == generation else { return } // 已播别的片，丢弃
@@ -1404,6 +1440,9 @@ final class PlayerViewModel: ObservableObject {
         // .mp4 送进 hls.js 解析不了播单（P1-7）。
         let currentIsHLS = current.lowercased().contains(".m3u8")
             || URL(string: current)?.pathExtension.lowercased() == "m3u8"
+        // round #37 第 3 项补丁：Referer 是禁设头，hls.js 发不出，带 Referer 的
+        // 线回退 hls.js 必然 403——跳过这级回退，直接走代理/切线（见 canHLSJSServe）。
+        let canFallbackToHLSJS = currentLine.map(PlaybackEngine.canHLSJSServe) ?? true
         // 404/410：服务端根本没有该片源，同线换引擎没有意义
         //（memojav 缺号时 native→拦截器→hls.js→代理全试一遍也是 404），
         // 直接跳过下面五段引擎升级，切备用线。
@@ -1439,6 +1478,7 @@ final class PlayerViewModel: ObservableObject {
                 // 只对 .m3u8 线：hlsjs+MP4 线走拦截器失败后不再送 hls.js（P1-7）。
                 if currentEngine == .nativeIntercepted,
                    currentIsHLS,
+                   canFallbackToHLSJS,
                    PlaybackCapabilities.hasHLSJS,
                    !hasTriedFallback(url: current, engine: .hlsjs) {
                     markFallbackTried(url: current, engine: .hlsjs)
@@ -1456,6 +1496,7 @@ final class PlayerViewModel: ObservableObject {
             if currentEngine == .proxy,
                hintIsHLSJS,
                currentIsHLS,
+               canFallbackToHLSJS,
                PlaybackCapabilities.hasHLSJS,
                !hasTriedFallback(url: current, engine: .hlsjs) {
                 markFallbackTried(url: current, engine: .hlsjs)
