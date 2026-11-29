@@ -123,39 +123,67 @@ final class CustomPlayerController: ObservableObject {
     /// 前后台切换监听（seek 看门狗暂停/续计用）。
     private var seekLifecycleObservers: [NSObjectProtocol] = []
     /// 看门狗进展基线（seek 发起时采样）与上一次 2 秒采样快照、最近一次
-    /// 观测到进展的时刻（systemUptime）。延长看门狗时拿上一次快照作差分。
+    /// 观测到进展的时刻（systemUptime）。快照只供死管道判定作差分——
+    /// 任何信号增长都只证明管道还活着，绝不当 seek 进展、绝不延长看门狗。
     private var seekProgressBaseline: SeekProgressSnapshot?
     private var seekPreviousProgressSnapshot: SeekProgressSnapshot?
     private var seekLastProgressUptime: TimeInterval = 0
-    /// 看门狗已延长次数（仅计数诊断用，不设上限——每次延长都要重新采样，
-    /// 完整一个窗口零推进就不再延长）。
-    private var seekExtensionCount: Int = 0
+    /// 本次用户 seek 的绝对起点（systemUptime）：自适应预算与 60 秒总硬上限
+    /// 都从这里算；重试/踢活/重建一律不重置（Claude：rebuild 不得重置 deadline）。
+    private var seekStartUptime: TimeInterval = 0
+    /// 本次 seek 的自适应预算（秒）：attempt 1 时按实测网速算出（见 adaptiveSeekTimeout），
+    /// 之后一律不刷新（重试/踢活/重建都不刷新；死管道阈值按它算）。
+    private var seekBudgetSeconds: TimeInterval = 0
+    /// 本次 seek 的单次尝试截止时刻（systemUptime）：踢活/重试复用它，重建/回退重设它。
+    private var seekAttemptDeadlineUptime: TimeInterval = 0
+    /// 本次 seek 的总硬上限截止时刻（systemUptime = 起点 + 60 秒）：含重建与回退，
+    /// 任何路径不得超过；切后台时随后台时长顺延（只计前台时间）。
+    private var seekHardDeadlineUptime: TimeInterval = 0
+    /// 切后台的时刻（systemUptime）：回前台时把两条 deadline 各顺延后台时长。
+    private var seekBackgroundedUptime: TimeInterval?
+    /// 上一个好位置（秒）：新用户 seek 发起时记当前播放点，seek 成功时记实际落点；
+    /// 看门狗放弃时回退到这里。初始 0 = 还没有好位置。
+    private var seekLastGoodSeconds: Double = 0
+    /// 本次 seek 是否已用过重建（最多一次）、是否已踢过（最多一次）、是否正在回退。
+    private var seekRebuildUsed = false
+    private var seekKicked = false
+    private var seekReverting = false
+    /// 死管道：快照信号（事件数/字节/缓冲）在阈值窗口内完全无变化（负证据专用；
+    /// 有变化只说明管道还活着，绝不当 seek 进展——见 sampleSeekProgress）。
+    private var seekDeadPipe = false
+    /// 目标持续已覆盖的起始时刻（systemUptime）：覆盖超 3 秒且 completion 不来
+    /// 就轻踢一次；目标一脱离覆盖就清零。
+    private var seekCoveredSinceUptime: TimeInterval?
     /// 自适应看门狗预算（秒）：按实测 observedBitrate 估算 2 个分片下载 +
     /// 建连余量，钳制在 [seekMinTimeoutSeconds, seekMaxTimeoutSeconds]；
     /// 没有 observedBitrate 时默认 seekDefaultTimeoutSeconds。
     /// 固定 10 秒一刀切已删：慢网上 10 秒必误杀正在下的分片。
+    /// 钳制 [22, 45] 落在 Claude 拍板的 [20, 45] 区间内（22 是 ChatGPT 收敛值，
+    /// 由 memojav 实测定，不另改公式）。
     private static let seekMinTimeoutSeconds: TimeInterval = 22
     private static let seekDefaultTimeoutSeconds: TimeInterval = 30
     private static let seekMaxTimeoutSeconds: TimeInterval = 45
-    /// 检测到真实进展时每次延长的秒数（延长时不递增 seekPhaseToken，
-    /// 在途 player.seek 的真实回调必须继续有效）。
-    private static let seekProgressExtensionSeconds: TimeInterval = 10
+    /// 总硬上限（秒）：一次用户 seek 从发起算起、含重建与回退，绝不超过 60 秒。
+    private static let seekHardCapSeconds: TimeInterval = 60
+    /// 回退 seek 的等待上限（秒）：回退目标的缓冲通常还在，8 秒足够；
+    /// 同时受总硬上限约束。
+    private static let seekRevertTimeoutSeconds: TimeInterval = 8
     /// 目标已缓冲时 waitingForPlayback 的等待上限（秒）：已缓冲还卡 waiting
     /// 说明不是下载慢，是起播卡住了，8 秒后踢活/恢复接手。
     private static let seekBufferedWaitTimeoutSeconds: TimeInterval = 8
     /// Stage 1 playImmediately 踢活的观察窗口（秒）：给异步切到 .playing 留时间，
     /// 绝不紧接着同步重 seek 把踢活打断。
     private static let seekKickGraceSeconds: TimeInterval = 2.5
-    /// seek 回调已回 finished==true、但实际落点不在容差内时的重武间隔（秒）：
-    /// seek 本身已结束，短重武看门狗让踢活/延长/重建尽快接手，不用等满整个预算。
-    private static let seekFarLandingRearmSeconds: TimeInterval = 3.0
+    /// 目标已覆盖但 completion 迟迟不来时轻踢的等待阈值（秒）：超过就当播放器
+    /// 状态问题，cancelPendingSeeks 后重发一次 seek（不重建）。
+    private static let seekCoveredKickThresholdSeconds: TimeInterval = 3.0
     /// 从后台回前台时的最小宽限秒数：避免刚回前台网络/解码器未苏醒就被 0.1 秒剩余时间误杀。
     private static let foregroundResumeMinGraceSeconds: TimeInterval = 3.0
 
     /// Seek 恢复完整阶段（attempt：1 = 首次 seek；2 = 仅 finished==false 时的
     /// 立刻重试；3 = 重建 item 后的 seek）：
     /// seeking(1) -> (finished) waitingForPlayback(1)
-    /// -> (看门狗到期) kickingPlayback（仅目标已缓冲）/ 延长 / 重建
+    /// -> (看门狗到期) kickingPlayback（仅目标已缓冲）/ 重建一次 / 回退 lastGood
     /// -> waitingForReplacement -> seeking(3) -> waitingForPlayback(3) -> 终端。
     private enum SeekPhase: Equatable {
         case seeking(attempt: Int)
@@ -241,6 +269,7 @@ final class CustomPlayerController: ObservableObject {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         hideTask?.cancel()
         stallKickTask?.cancel()
+        noProgressWatchdogTask?.cancel()
         capLiftTask?.cancel()
         seekWatchdogWorkItem?.cancel()
         for observer in seekLifecycleObservers {
@@ -299,15 +328,28 @@ final class CustomPlayerController: ObservableObject {
             didMarkFailedURL = nil
         }
         // 新片/新一集（generation 变了）从 0:00 起；同片切线保当前进度。
+        // 失败的 item 也算：播中 403 后切线/重铸时，失败位置就是续播点
+        //（.failed 的 item 时间冻在失败点；currentTime 仍有效，>1 秒才认；
+        // 播单尚未就绪的 .unknown 此时 currentTime 是 0，自然被滤掉）。
+        // round #37 第 5 项 A 档：重铸回来的新线靠这里 seek 回失败前位置续播。
         let generation = viewModel.playGeneration
         let isNewSession = generation != lastGeneration
         lastGeneration = generation
         var resumeAt: CMTime? = nil
-        if !isNewSession, let item = player.currentItem, item.status == .readyToPlay {
+        if !isNewSession, let item = player.currentItem, item.status != .unknown {
             let t = player.currentTime()
             if t.seconds.isFinite && t.seconds > 1 {
                 resumeAt = t
             }
+        }
+        // item 18 方案 A（MissAV 片头跳过）：新会话 + 无续播点时，当前线声明了
+        // 正片起点就起播后 seek 一次到起点（走 replaceItem → pendingResumeAt
+        // 的精确 seek 路径；seek 失败时 finishSeek(false) 恢复意图、从当前
+        // 位置播，即静默回落到 0:00）。resumeAt 已有时（同片切线/失败恢复）
+        // 不抢——失败前位置通常已过片头，续播优先。
+        if resumeAt == nil, isNewSession,
+           let skip = viewModel.skipToSecondsForCurrentLine, skip > 1 {
+            resumeAt = CMTime(seconds: skip, preferredTimescale: 600)
         }
         shouldPlay = true
         lastURL = url
@@ -348,7 +390,7 @@ final class CustomPlayerController: ObservableObject {
     /// pornjav 的 native 线完全不受影响。拦截器接手后 headers 参数不再经
     /// AVURLAssetHTTPHeaderFieldsKey 传（只作用于建 asset 那一次调用，管不到子请求），
     /// 头由拦截器给每个子请求带。
-    private func replaceItem(_ url: URL?, headers: [String: String]?, resumeAt: CMTime?, resourceLoader: HLSResourceLoader? = nil, preserveSeekRecovery: Bool = false) {
+    private func replaceItem(_ url: URL?, headers: [String: String]?, resumeAt: CMTime?, resourceLoader: HLSResourceLoader? = nil, preserveSeekRecovery: Bool = false, reuseAsset: AVAsset? = nil) {
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         loadedRangesObservation?.invalidate()
@@ -363,6 +405,7 @@ final class CustomPlayerController: ObservableObject {
         }
         stallKickTask?.cancel()
         stallKickTask = nil
+        stopNoProgressWatchdog()
         capLiftTask?.cancel()
         capLiftTask = nil
         if !preserveSeekRecovery {
@@ -390,7 +433,13 @@ final class CustomPlayerController: ObservableObject {
             return
         }
         let item: AVPlayerItem
-        if let resourceLoader {
+        if let reuseAsset {
+            // Seek 卡死重建：复用旧 item 的 asset（Claude）——只丢 item 状态，
+            // 保留已解析的播单与密钥；delegate 早挂在该 asset 上，不用重设。
+            // 拦截线路仍记下同一个 loader 实例（activeResourceLoader 的 bookkeeping 不变）。
+            activeResourceLoader = resourceLoader
+            item = AVPlayerItem(asset: reuseAsset)
+        } else if let resourceLoader {
             // 拦截线路：scheme 换成 hlsloader://，delegate 接管播单/密钥请求。
             // asset 只认这个自定义 scheme 的 URL；currentURL 本身仍保持 https 原地址。
             // UA 走公开 API（AVURLAssetHTTPUserAgentKey，等值字面量——该常量在
@@ -435,6 +484,8 @@ final class CustomPlayerController: ObservableObject {
         // 只是让 asset 提前走完 TLS/重定向/签名校验，首个 play() 少等首字节）。
         Task { _ = try? await item.asset.load(.isPlayable) }
         currentItem = item
+        // item 7④：新项建好就起无进展看门狗（旧项的已在 replaceItem 开头停掉）。
+        startNoProgressWatchdog()
         // 就绪后 play：自动播真正可靠的触发点。旧播放器只在 replace 后调一次 play()，
         // item 还没就绪时那次 play() 会丢，时间就停在 0:00:00 不走——这里就绪后再补一次。
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
@@ -481,9 +532,17 @@ final class CustomPlayerController: ObservableObject {
                     // 不管是不是重建恢复，代际号都要 +1：重建恢复不 +1 时，
                     // 重建前那次 seek 的旧回调还能对上号、误触 completeSeek。
                     seekGeneration &+= 1
+                    // 续播目标先夹进可 seek 范围（第 5 项 A 档：重铸回来的新线
+                    // seek 回失败前位置前必须确认 seekableTimeRanges 包含该位置；
+                    // VOD 的真正作用是夹到 duration - 0.5s，免得 seek 到尾部立即 ended）。
+                    let clamped = clampToSeekable(resumeAt, for: item)
+                    let isRebuildRecovery = recoveryAttempt != nil
                     performSeek(
-                        to: resumeAt,
-                        phase: .seeking(attempt: recoveryAttempt ?? 1)
+                        to: clamped,
+                        phase: .seeking(attempt: recoveryAttempt ?? 1),
+                        isNewUserSeek: !isRebuildRecovery,
+                        attemptBudget: isRebuildRecovery
+                            ? min(adaptiveSeekTimeout(), remainingHardCapTime()) : nil
                     )
                 } else if shouldPlay {
                     player.play()
@@ -591,6 +650,65 @@ final class CustomPlayerController: ObservableObject {
                   self.player.currentItem === self.currentItem else { return }
             self.player.play()
         }
+    }
+
+    /// item 7④：无进展看门狗——直连分片黑洞的兜底（与 Batch 2 的 seek 看门狗
+    /// 是两只不同的狗：那只管 seek 操作的死活，这只管“播着播着分片拉不到、
+    /// 播放器不报错、无限缓冲”——AVPlayer 的 errorLog 在这种情况下不出错，
+    /// handleItemFailure 永远等不到，梯子永远不触发）。每 5 秒看一次：
+    /// 缓冲末端与播放位置 20 秒都不动、且播放器在等播
+    /// （waitingToPlayAtSpecifiedRate）、item 已 ready、且不在 seek/拖动中
+    /// → 判死，走 markFailed（stage:.segmentFetch），由 ViewModel 的
+    /// D→P 棘轮把该 host 强制改走代理。replaceItem（建新项）时起，
+    /// 换项/停播/deinit 时停。
+    private var noProgressWatchdogTask: Task<Void, Never>?
+
+    private func startNoProgressWatchdog() {
+        stopNoProgressWatchdog()
+        noProgressWatchdogTask = Task { [weak self] in
+            var lastBuffered: Double?
+            var lastTime: Double?
+            var stalledSince: Date?
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled else { break }
+                // 门：用户还想播、在等数据、item 已就绪、且不在 seek/拖动中。
+                // 不在门里（暂停/播着/换项中）→ 计时清零，不误判。
+                let gated = self.shouldPlay
+                    && !self.isScrubbing
+                    && !self.isSeekingInFlight
+                    && self.seekPhase != .waitingForReplacement
+                    && self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    && self.player.currentItem === self.currentItem
+                    && self.currentItem?.status == .readyToPlay
+                let frozen = gated
+                    && abs(self.bufferedEnd - (lastBuffered ?? self.bufferedEnd)) < 0.05
+                    && abs(self.currentTime - (lastTime ?? self.currentTime)) < 0.05
+                lastBuffered = self.bufferedEnd
+                lastTime = self.currentTime
+                if frozen {
+                    if stalledSince == nil { stalledSince = Date() }
+                    if let since = stalledSince, Date().timeIntervalSince(since) >= 20 {
+                        // 判死：同 handleItemFailure 的 didMarkFailedURL 护栏，
+                        // 同一 URL 只报一次；markFailed 的 D→P 棘轮接手。
+                        guard let url = self.lastURL, self.didMarkFailedURL != url else { break }
+                        self.didMarkFailedURL = url
+                        self.viewModel.markFailed(
+                            "分片拉取长时间没有进展（直连分片可能被卡住）",
+                            stage: .segmentFetch, failedURL: url
+                        )
+                        break
+                    }
+                } else {
+                    stalledSince = nil
+                }
+            }
+        }
+    }
+
+    private func stopNoProgressWatchdog() {
+        noProgressWatchdogTask?.cancel()
+        noProgressWatchdogTask = nil
     }
 
     /// 起播码率封顶的放开：连续播满 12 秒才放开（800Kbps + 720p → 不限），
@@ -825,7 +943,8 @@ final class CustomPlayerController: ObservableObject {
     }
 
     /// 3. 松手：发出唯一一次精确 seek（自适应容差），仅在 seek 完成且用户仍想播时 play()，
-    /// 并挂前台自适应预算看门狗（目标已缓冲先踢活；预算耗尽 + 完整窗口零推进才重建 item）。
+    /// 并挂前台自适应预算看门狗（预算 22–45 秒、总账 60 秒封顶；到期只重建一次或回退，
+    /// 缓冲信号绝不延长）。
     /// 若 item 仍在重建（.unknown）则更新 pendingResumeAt，等就绪后跳到最新目标，不丢用户操作；
     /// item 已 .failed 则重建 item 到目标时间。
     func endScrub(to seconds: Double) {
@@ -844,7 +963,7 @@ final class CustomPlayerController: ObservableObject {
         switch item.status {
         case .readyToPlay:
             seekGeneration &+= 1
-            performSeek(to: target, phase: .seeking(attempt: 1))
+            performSeek(to: target, phase: .seeking(attempt: 1), isNewUserSeek: true)
         case .unknown:
             pendingResumeAt = target
             pendingSeekRecoveryAttempt = nil
@@ -865,9 +984,35 @@ final class CustomPlayerController: ObservableObject {
     /// 没有 5 秒兜底 Task：seek 回调 5 秒不回时强制 completeSeek 是本次
     /// 事故的根因之一——它用 player.currentTime() 发布的陈旧时间把进度条
     /// 打回旧位置，还会把未落点的 item 强制 play() 回 0:00；
-    /// 回调不回时由看门狗 + 进展采样接管（延长/重建），不伪造完成。
-    private func performSeek(to targetTime: CMTime, phase: SeekPhase) {
+    /// 回调不回时由看门狗 + 进展采样接管（重建/回退），不伪造完成。
+    /// - isNewUserSeek：一次全新的用户 seek（松手/新一集续播）——重置绝对起点、
+    ///   预算、总硬上限与重建/踢活/回退标志，并记 lastGood = 当前播放点；
+    ///   重试/踢活/回退/重建后 seek 一律 false，绝对时间绝不重置。
+    /// - attemptBudget：非 nil 时把单次尝试截止重设为 min(现在 + 该值, 总硬上限)
+    ///   （重建后 seek 与回退 seek 用；重试/踢活传 nil，复用剩余尝试时间）。
+    private func performSeek(
+        to targetTime: CMTime, phase: SeekPhase,
+        isNewUserSeek: Bool = false, attemptBudget: TimeInterval? = nil
+    ) {
         let operation = seekGeneration
+        let now = ProcessInfo.processInfo.systemUptime
+        if isNewUserSeek {
+            seekStartUptime = now
+            seekBudgetSeconds = adaptiveSeekTimeout()
+            seekAttemptDeadlineUptime = now + seekBudgetSeconds
+            seekHardDeadlineUptime = now + Self.seekHardCapSeconds
+            seekBackgroundedUptime = nil
+            seekRebuildUsed = false
+            seekKicked = false
+            seekReverting = false
+            seekDeadPipe = false
+            seekCoveredSinceUptime = nil
+            let current = player.currentTime()
+            seekLastGoodSeconds = (current.isNumeric && current.seconds.isFinite) ? current.seconds : 0
+        }
+        if let attemptBudget {
+            seekAttemptDeadlineUptime = min(now + attemptBudget, seekHardDeadlineUptime)
+        }
         seekPhaseToken &+= 1
         let token = seekPhaseToken
         seekPhase = phase
@@ -883,16 +1028,23 @@ final class CustomPlayerController: ObservableObject {
             player.currentItem?.cancelPendingSeeks()
         }
 
-        // 看门狗基线：seek 发起时采样，供进展判断作起点。
+        // 看门狗基线：每次发 seek 都重采样，供死管道判定作起点。
         // 最近进展时刻初值 = 0（“还没观测到进展”）：2 秒采样发现增长才刷新。
-        // 绝不能初值 = 发起时刻——远落点 3 秒重武/踢活 2.5 秒重武到期时，
-        // 距发起还不到 4 秒，看门狗会误判“最近 4 秒有进展”白延 10 秒。
         seekProgressBaseline = captureProgressSnapshot()
         seekPreviousProgressSnapshot = seekProgressBaseline
         seekLastProgressUptime = 0
-        seekExtensionCount = 0
+        seekDeadPipe = false
+        seekCoveredSinceUptime = nil
 
-        startSeekWatchdog(operation: operation, token: token, timeout: adaptiveSeekTimeout())
+        // 看门狗按剩余尝试时间武装（不是每次都发满额预算）：
+        // 剩余时间已耗尽时不发 seek（发了也没时间等），直接武装一个立即到期的
+        // 看门狗，让 advanceSeekRecovery 当场决策重建/回退。
+        let remaining = remainingAttemptTime()
+        guard remaining > 0 else {
+            startSeekWatchdog(operation: operation, token: token, timeout: 0)
+            return
+        }
+        startSeekWatchdog(operation: operation, token: token, timeout: remaining)
 
         let tolerance = CMTime(seconds: seekAppliedToleranceSeconds, preferredTimescale: 600)
         player.seek(to: targetTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
@@ -912,40 +1064,30 @@ final class CustomPlayerController: ObservableObject {
         }
     }
 
-    /// seek 真实回调 finished==true：只在落点在自适应容差内时才发布 actual；
-    /// 落点离目标超过容差（远落点）时不切换阶段、不调 player.play()、
-    /// 不发布 actual——currentTime 保持 seekTarget，进度条锁在目标不动，
-    /// 只重武当前阶段的看门狗（3 秒），让踢活/延长/重建尽快接手。
+    /// seek 真实回调 finished==true：这就是成功（Claude）——落点只记日志，
+    /// 不因落点离目标远就拒绝：finished==true 但落点超容差时，旧代码把进度条
+    /// 锁在目标、只重武 3 秒看门狗，是早拖卡死的锁存器之一；现在直接接受，
+    /// 把 UI 回写到真实 currentTime，用户不满意可以再拖。
     /// 播不播以 live shouldPlay 为准（用户在 seek 中途点暂停/播放都以最新意图为准）。
     /// 若用户仍想播，切到 .waitingForPlayback 并保持看门狗运行直到 timeControlStatus
     /// 真正进入 .playing（play() 后若卡在 waiting，看门狗按阶段升级兜底）。
     private func completeSeek(operation: UInt64, fromPhase: SeekPhase) {
-        let actual = player.currentTime()
-        let tol = seekAppliedToleranceSeconds
-        let landedNearTarget: Bool
-        if actual.isNumeric, actual.seconds.isFinite {
-            landedNearTarget = abs(actual.seconds - seekTarget.seconds) <= tol
-        } else {
-            landedNearTarget = false
-        }
-        guard landedNearTarget else {
-            // 远落点：不发布 actual、不切换阶段、不 play()。
-            // currentTime 保持 seekTarget（进度条锁在目标），
-            // 短重武 3 秒看门狗：seek 本身已结束，尽快让踢活/延长/重建接手。
-            #if DEBUG
-            print("[Seek] far landing: actual=\(actual.seconds) target=\(seekTarget.seconds) tol=\(tol), re-arming watchdog")
-            #endif
-            // 远落点重武 3 秒：最近进展时刻归零，否则重武到期时距上次分片落袋
-            // 不足 4 秒会误判“最近 4 秒有进展”白延 10 秒（与 performSeek 初值 0 同理）。
-            seekLastProgressUptime = 0
-            stopSeekWatchdog()
-            seekWatchdogRemaining = Self.seekFarLandingRearmSeconds
-            scheduleSeekWatchdog(operation: operation, token: seekPhaseToken)
+        // 回退 seek 完成：用户那次 seek 本来就没成功，回退只是回到好位置——
+        // 终端收尾（回写真实时间、按意图恢复播放/暂停），不再进 waitingForPlayback。
+        if seekReverting {
+            finishSeek(success: false)
             return
         }
-        // 落点在容差内：发布 actual（与目标差 ≤ 容差，进度条不跳变）。
-        if actual.isNumeric {
+        let actual = player.currentTime()
+        let tol = seekAppliedToleranceSeconds
+        if actual.isNumeric, actual.seconds.isFinite {
+            #if DEBUG
+            if abs(actual.seconds - seekTarget.seconds) > tol {
+                print("[Seek] far landing (accepted): actual=\(actual.seconds) target=\(seekTarget.seconds) tol=\(tol)")
+            }
+            #endif
             currentTime = actual.seconds
+            seekLastGoodSeconds = actual.seconds
         } else {
             currentTime = seekTarget.seconds
         }
@@ -960,45 +1102,60 @@ final class CustomPlayerController: ObservableObject {
             if player.timeControlStatus == .playing {
                 playbackDidBecomeActive()
             } else {
-                // 重建后 seek（attempt 3）：目标分片在重建前已确认下载过，
-                // 落点后等起播的上限是 8 秒——已缓冲还卡 waiting 说明是起播卡住，
-                // 不是下载慢，8 秒后踢活/恢复接手。
-                // 初次/重试 seek：落点后等起播用自适应预算（目标分片可能还在下）。
-                let timeout = attempt == 3 ? Self.seekBufferedWaitTimeoutSeconds : adaptiveSeekTimeout()
-                startSeekWatchdog(operation: operation, token: token, timeout: timeout)
+                // 等起播的等待：重建后 seek（attempt 3）上限 8 秒（目标分片在重建前
+                // 已确认下载过，已缓冲还卡 waiting 说明是起播卡住，不是下载慢）；
+                // 初次/重试 seek至少给 8 秒起播宽限；一律受总硬上限约束。
+                // 硬上限已耗尽时不再武装看门狗——seek 本身已成功，直接按已起播收尾，
+                // 起播慢由 stallKick 接手，不把一次成功的 seek 回退掉。
+                let playbackWait: TimeInterval
+                if attempt == 3 {
+                    playbackWait = min(Self.seekBufferedWaitTimeoutSeconds, remainingHardCapTime())
+                } else {
+                    playbackWait = min(max(remainingAttemptTime(), Self.seekBufferedWaitTimeoutSeconds), remainingHardCapTime())
+                }
+                if playbackWait > 0 {
+                    startSeekWatchdog(operation: operation, token: token, timeout: playbackWait)
+                } else {
+                    playbackDidBecomeActive()
+                }
             }
         } else {
-            isSeekingInFlight = false
-            seekPhase = nil
-            stopSeekWatchdog()
-            isLoading = false
+            finishSeek(success: true)
         }
     }
 
-    /// seek 真实回调 finished==false：只重试一次（attempt 1 -> 2），
-    /// 不取消、不重建——finished==false 只是这次 seek 被取消/打断，
-    /// 不是卡死；卡死的恢复只走看门狗到期。
+    /// seek 真实回调 finished==false：代际有效却回 false，说明被 item 状态变化
+    /// 或 replace 打断（Claude）——踢活一次（cancelPendingSeeks 后重发同一目标，
+    /// 不重置绝对预算）；踢过一次还回 false 就直接回退，不再等看门狗。
+    /// 回退 seek 回 false：回退本身失败，进终端收尾。
     private func handleSeekReturnedFalse(operation: UInt64, phase: SeekPhase) {
         guard operation == seekGeneration,
               isSeekingInFlight,
               seekPhase == phase else { return }
-        if case let .seeking(attempt: attempt) = phase, attempt == 1 {
+        if seekReverting {
+            finishSeek(success: false)
+            return
+        }
+        if case let .seeking(attempt: attempt) = phase, attempt == 1, !seekKicked {
+            seekKicked = true
+            player.currentItem?.cancelPendingSeeks()
             performSeek(to: seekTarget, phase: .seeking(attempt: 2))
         } else {
-            // attempt 2/3 回 false：不再重试，等在途看门狗到期接管
-            //（重试路径不取消，旧看门狗继续跑）。
-            #if DEBUG
-            print("[Seek] seek returned false on \(phase), watchdog continues")
-            #endif
+            giveUpSeek()
         }
     }
 
     /// 播放器真正进入 .playing 后由 handleTimeControlStatus 调用，解除 seek 看门狗。
+    /// 正在播的位置就是好位置，记下来供下一次 seek 回退用。
     private func playbackDidBecomeActive() {
         isSeekingInFlight = false
         seekPhase = nil
         isLoading = false
         stopSeekWatchdog()
+        let now = player.currentTime()
+        if now.isNumeric, now.seconds.isFinite {
+            seekLastGoodSeconds = now.seconds
+        }
     }
 
     /// 作废当前 seek 操作：代际号与阶段令牌 +1（旧回调/旧看门狗失效）、停看门狗、
@@ -1010,18 +1167,18 @@ final class CustomPlayerController: ObservableObject {
         player.currentItem?.cancelPendingSeeks()
         isSeekingInFlight = false
         seekPhase = nil
+        seekReverting = false
+        seekDeadPipe = false
+        seekCoveredSinceUptime = nil
     }
 
-    /// 看门狗到期时的恢复（按当前事实决策，不按固定次数）：
-    /// 1) 目标已缓冲 → 踢活（窗口化判定，2.5 秒异步观察窗）；
-    ///    已在踢活阶段且踢活没起效 → 不再重复踢活，直接进重建/终结。
-    /// 2) 目标未缓冲、但最近 4 秒内有真实进展（分片刚落袋）→ 延长 10 秒，
-    ///    不递增 seekPhaseToken（在途 player.seek 的真实回调继续有效），
-    ///    延长次数不限——每次到期都重新判断，完整窗口零推进才进重建。
-    /// 3) 目标未缓冲且完整窗口零推进 → 重建 item（仅一次）或终结。
-    /// 注意：延长看的是“最近进展时刻”（2 秒采样刷新），不是“上一快照”——
-    /// loadedTimeRanges/accessLog 只在分片完成时刷新，单个分片下载途中
-    /// 纹丝不动；单片下载中的保护是自适应预算本身，不是 2 秒采样。
+    /// 看门狗到期时的决策（Claude 的 onDeadline + 回退）：
+    /// 延长分支已删——旧代码“最近 4 秒有进展就 +10 秒，不设上限”是早拖卡死的
+    /// 放大器：首帧后几秒起播缓冲一直在旧播放点前方落袋，进展信号恒真，
+    /// 看门狗永远走不到重建。缓冲信号现在只当负证据（死管道判定，见
+    /// sampleSeekProgress），绝不当 seek 进展。
+    /// 顺序：暂停态作废 → 授权失败直接回退 → .seeking 阶段目标已覆盖且没踢过则
+    /// 轻踢一次 → 重建三条件（仅一次）→ 其余一律回退到上一个好位置。
     private func advanceSeekRecovery(operation: UInt64, phase: SeekPhase, reason: String) {
         guard operation == seekGeneration,
               isSeekingInFlight,
@@ -1030,7 +1187,7 @@ final class CustomPlayerController: ObservableObject {
 
         // 暂停态：绝不触发重 seek/重建/踢活——直接作废这次 seek（停在当前位置，
         // 不清 shouldPlay、不暂停播放器；用户再点播放就从当前位置播，不挂死）。
-        // 正常播放态才进下面的踢活/延长/重建。
+        // 正常播放态才进下面的踢活/重建/回退。
         // 注意：pauseByUser 只在 .waitingForPlayback/.kickingPlayback 作废，
         // .seeking 阶段用户点暂停时 seek 还在途，所以这里必须再拦一道。
         guard shouldPlay else {
@@ -1041,55 +1198,95 @@ final class CustomPlayerController: ObservableObject {
             return
         }
 
-        // 1. 目标已缓冲 → 踢活（窗口化判定：缓冲区间与 [目标±容差] 相交即算）。
-        let attempt = attempt(of: phase)
-        if shouldPlay, isTimeBufferedNear(seekTarget) {
-            // 已在踢活阶段且踢活没起效：不再重复踢活，直接进重建/终结。
-            if case .kickingPlayback = phase {
-                rebuildOrFailSeek(operation: operation, attempt: attempt, reason: reason)
+        // 诊断先行：读 errorLog/accessLog，区分网络慢 vs 授权失败（Claude）。
+        // 授权失败（401/403）时重建同一条线只会再 403，直接回退。
+        #if DEBUG
+        if let errorEvent = player.currentItem?.errorLog()?.events.last {
+            print("[Seek] watchdog expired: errorLog domain=\(errorEvent.errorDomain ?? "") code=\(errorEvent.errorStatusCode) uri=\(errorEvent.uri ?? "")")
+        }
+        if let accessEvent = player.currentItem?.accessLog()?.events.last {
+            print("[Seek] watchdog expired: observedBitrate=\(Int(accessEvent.observedBitrate)) stalls=\(accessEvent.numberOfStalls)")
+        }
+        #endif
+        if seekHasAuthFailure() {
+            giveUpSeek()
+            return
+        }
+
+        let covered = isTimeBufferedNear(seekTarget)
+        switch phase {
+        case .seeking:
+            // 目标已覆盖且没踢过 → 轻踢一次（cancelPendingSeeks 后重发同一目标），
+            // 8 秒窗口且受总硬上限约束；踢过一次就不再踢。
+            if covered, !seekKicked, !seekReverting, remainingHardCapTime() > Self.seekRevertTimeoutSeconds {
+                seekKicked = true
+                player.currentItem?.cancelPendingSeeks()
+                performSeek(
+                    to: seekTarget, phase: phase,
+                    attemptBudget: min(Self.seekRevertTimeoutSeconds, remainingHardCapTime())
+                )
                 return
             }
-            seekPhaseToken &+= 1
-            let token = seekPhaseToken
-            seekPhase = .kickingPlayback(attempt: attempt)
-            player.playImmediately(atRate: 1.0)
-            if player.timeControlStatus == .playing {
-                playbackDidBecomeActive()
-            } else {
-                startSeekWatchdog(operation: operation, token: token, timeout: Self.seekKickGraceSeconds)
+            // 重建三条件（Claude）：item 已 failed / 死管道 / 目标已覆盖且踢过一次仍无完成。
+            // 其余情况就是“数据到得慢”，重建只会把下了一半的分片丢掉重来——回退。
+            if seekRebuildWorthIt(covered: covered),
+               !seekRebuildUsed, !seekReverting,
+               isTargetSeekable(), remainingHardCapTime() > 10 {
+                seekRebuildUsed = true
+                rebuildSeekItem(operation: operation, reason: reason)
+                return
             }
-            return
+            giveUpSeek()
+        case .waitingForPlayback, .kickingPlayback:
+            let attempt = attempt(of: phase)
+            // seek 已落点、只是在等起播：目标已缓冲 → 踢活播放（playImmediately），
+            // 已在踢活阶段且踢活没起效 → 不再重复踢活，进重建/回退。
+            if covered {
+                if case .kickingPlayback = phase {
+                    if seekRebuildWorthIt(covered: covered),
+                       !seekRebuildUsed, !seekReverting,
+                       isTargetSeekable(), remainingHardCapTime() > 10 {
+                        seekRebuildUsed = true
+                        rebuildSeekItem(operation: operation, reason: reason)
+                        return
+                    }
+                    giveUpSeek()
+                    return
+                }
+                let kickTimeout = min(Self.seekKickGraceSeconds, remainingHardCapTime())
+                guard kickTimeout > 0 else {
+                    giveUpSeek()
+                    return
+                }
+                seekPhaseToken &+= 1
+                let token = seekPhaseToken
+                seekPhase = .kickingPlayback(attempt: attempt)
+                player.playImmediately(atRate: 1.0)
+                if player.timeControlStatus == .playing {
+                    playbackDidBecomeActive()
+                } else {
+                    startSeekWatchdog(operation: operation, token: token, timeout: kickTimeout)
+                }
+                return
+            }
+            // 目标未缓冲：seek 已落点但目标区间没缓冲，起播等不到数据——回退。
+            giveUpSeek()
+        case .waitingForReplacement:
+            // 重建等就绪的窗口到期：新 item 没起来，终端失败。
+            failSeek("Replacement item timed out: \(reason)")
         }
-
-        // 2. 最近 4 秒内有真实进展（分片刚落袋）→ 延长 10 秒，不递增 token。
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - seekLastProgressUptime <= 4.0 {
-            seekExtensionCount += 1
-            #if DEBUG
-            print("[Seek] progress observed (\(reason)), extending watchdog +10s (count=\(seekExtensionCount))")
-            #endif
-            seekWatchdogRemaining = Self.seekProgressExtensionSeconds
-            scheduleSeekWatchdog(operation: operation, token: seekPhaseToken)
-            return
-        }
-
-        // 3. 目标未缓冲且完整窗口零推进 → 重建（仅一次）或终结。
-        rebuildOrFailSeek(operation: operation, attempt: attempt, reason: reason)
     }
 
-    /// 重建 item（仅一次）或终结：attempt < 3 → 重建；
-    /// 已是 attempt 3（重建后）→ failSeek。
-    /// 重建的前提是“预算已耗尽 + 完整窗口零推进 + 踢活已失败”
-    ///（调用方 advanceSeekRecovery 已做完踢活/延长判断，这里只看 attempt）。
+    /// 重建 item（仅一次；调用方已按三条件判定值得重建，这里只执行）。
+    /// 优先复用旧 item 的 asset（AVPlayerItem(asset: oldItem.asset)）：只丢 item
+    /// 状态，保留已解析的播单与密钥；只有怀疑连接或 URL 本身有问题时才该换新
+    /// AVURLAsset——本轮不做那档（死管道的重建也走复用：新 item 的加载请求
+    /// 本来就是新的 URLSession 任务，有机会换连接）。
     /// 重建 item 也挂进展采样看门狗（handleItemStatus 就绪后 performSeek
-    /// 会重建基线并重武自适应预算；就绪窗口内未就绪则 failSeek）。
-    private func rebuildOrFailSeek(operation: UInt64, attempt: Int, reason: String) {
-        guard attempt < 3 else {
-            failSeek("Seek failed after item rebuild: \(reason)")
-            return
-        }
-        guard let url = lastURL else {
-            failSeek("Seek stalled and no URL to rebuild: \(reason)")
+    /// 会重建基线并重武预算；就绪窗口内未就绪则 failSeek）。
+    private func rebuildSeekItem(operation: UInt64, reason: String) {
+        guard let url = lastURL, let oldItem = currentItem else {
+            failSeek("Seek stalled and no item to rebuild: \(reason)")
             return
         }
         seekPhaseToken &+= 1
@@ -1102,22 +1299,133 @@ final class CustomPlayerController: ObservableObject {
             headers: lastHeaders,
             resumeAt: seekTarget,
             resourceLoader: loader,
-            preserveSeekRecovery: true
+            preserveSeekRecovery: true,
+            reuseAsset: oldItem.asset
         )
-        // 重建 item 的就绪窗口也用前台自适应预算看门狗兜底。
-        startSeekWatchdog(operation: operation, token: token, timeout: adaptiveSeekTimeout())
+        // 重建 item 的就绪窗口：自适应预算与剩余硬上限取小，绝不超 60 秒总账。
+        startSeekWatchdog(
+            operation: operation, token: token,
+            timeout: min(adaptiveSeekTimeout(), remainingHardCapTime())
+        )
+    }
+
+    /// 回退到上一个好位置（Claude 的 giveUp）：旧位置的缓冲通常还在，几乎瞬时；
+    /// 回退再失败就进终端失败（finish，不再循环）。
+    /// 好位置就是起点（≤1 秒）或硬上限已耗尽时不发回退 seek，直接终端收尾——
+    /// 播放器本来就在起点附近，再 seek 一次没有意义。
+    private func giveUpSeek() {
+        guard !seekReverting, seekLastGoodSeconds > 1,
+              let item = player.currentItem, remainingHardCapTime() > 0 else {
+            finishSeek(success: false)
+            return
+        }
+        seekReverting = true
+        stopSeekWatchdog()
+        item.cancelPendingSeeks()
+        let attempt = seekPhase.map { attempt(of: $0) } ?? 1
+        seekTarget = CMTime(seconds: seekLastGoodSeconds, preferredTimescale: 600)
+        performSeek(
+            to: seekTarget, phase: .seeking(attempt: attempt),
+            attemptBudget: min(Self.seekRevertTimeoutSeconds, remainingHardCapTime())
+        )
+    }
+
+    /// Seek 终局（Claude 的 finish）：确定性清状态、回写真实时间、按意图恢复播放/暂停。
+    /// success==true 时更新 lastGood；回退完成时 success==false（用户那次 seek
+    /// 本来就没成功，lastGood 本来就是回退目标，不用更新）。
+    /// 从不擅自决定播或停：只恢复用户当时的意图（shouldPlay）。
+    private func finishSeek(success: Bool) {
+        stopSeekWatchdog()
+        seekGeneration &+= 1
+        seekPhaseToken &+= 1
+        isSeekingInFlight = false
+        seekPhase = nil
+        seekReverting = false
+        isLoading = false
+        let now = player.currentTime()
+        if now.isNumeric, now.seconds.isFinite {
+            currentTime = now.seconds
+            if success { seekLastGoodSeconds = now.seconds }
+        }
+        if shouldPlay { player.play() } else { player.pause() }
+    }
+
+    /// 剩余单次尝试时间（秒）：attempt 截止减现在；未设过时退回自适应预算（防御）。
+    private func remainingAttemptTime() -> TimeInterval {
+        guard seekAttemptDeadlineUptime > 0 else { return adaptiveSeekTimeout() }
+        return max(0, seekAttemptDeadlineUptime - ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// 剩余总硬上限时间（秒）：60 秒总账减已用；未设过时退回 60 秒（防御）。
+    private func remainingHardCapTime() -> TimeInterval {
+        guard seekHardDeadlineUptime > 0 else { return Self.seekHardCapSeconds }
+        return max(0, seekHardDeadlineUptime - ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// 重建值不值得（Claude 的三条件）：item 已 failed / 死管道 /
+    /// 目标已覆盖且踢过一次仍无 completion。其余情况一律回退。
+    private func seekRebuildWorthIt(covered: Bool) -> Bool {
+        player.currentItem?.status == .failed || seekDeadPipe || (covered && seekKicked)
+    }
+
+    /// 目标在不在可 seek 范围内（Claude）：VOD 的 seekableTimeRanges 几乎恒真，
+    /// 检查基本是空的；ranges 为空（item 未就绪）时不拦，由 performSeek 的
+    /// clamp 兜底。
+    private func isTargetSeekable() -> Bool {
+        guard let item = player.currentItem else { return false }
+        let ranges = item.seekableTimeRanges
+        if ranges.isEmpty { return true }
+        return ranges.contains { $0.timeRangeValue.containsTime(seekTarget) }
+    }
+
+    /// 把目标夹进可 seek 范围（Claude 的 clamp）：VOD 的真正用途是夹到
+    /// duration - 0.5s，避免 seek 到尾部立即 ended；ranges 有值且目标不在
+    /// 其中时，落到最近区间的端点。
+    private func clampToSeekable(_ time: CMTime, for item: AVPlayerItem) -> CMTime {
+        let seconds = time.seconds
+        guard seconds.isFinite else { return .zero }
+        let d = item.duration.seconds
+        var s = d.isFinite ? min(max(0, seconds), max(0, d - 0.5)) : max(0, seconds)
+        let ranges = item.seekableTimeRanges.map(\.timeRangeValue)
+        if !ranges.isEmpty {
+            let t = CMTime(seconds: s, preferredTimescale: 600)
+            if !ranges.contains(where: { $0.containsTime(t) }) {
+                if let range = ranges.filter({ $0.start.seconds <= s }).max(by: { $0.start.seconds < $1.start.seconds }) {
+                    s = max(range.start.seconds, min(s, range.start.seconds + range.duration.seconds - 0.5))
+                } else if let first = ranges.min(by: { $0.start.seconds < $1.start.seconds }) {
+                    s = first.start.seconds
+                }
+            }
+        }
+        return CMTime(seconds: max(0, s), preferredTimescale: 600)
+    }
+
+    /// 看门狗到期时的诊断（Claude）：读 errorLog，区分网络慢 vs 授权失败。
+    /// 最近一条 errorLog 是 401/403 → 授权失败（重建同一条线只会再 403，直接回退）。
+    private func seekHasAuthFailure() -> Bool {
+        guard let code = player.currentItem?.errorLog()?.events.last?.errorStatusCode else { return false }
+        return code == 401 || code == 403
     }
 
     /// Seek 终端失败：停看门狗、取消待处理 seek、停播、清意图，不再重试。
     /// 原因只打 DEBUG 日志（不弹用户可见报错，用户点播放可重试）。
+    /// 终端时必须把显示时间恢复到真实 currentTime（此前缺这一步，进度条会
+    /// 永远锁在 seek 目标位置）；拿不到真实时间才退回上一个好位置。
     private func failSeek(_ reason: String) {
         stopSeekWatchdog()
+        let now = player.currentTime()
+        if now.isNumeric, now.seconds.isFinite {
+            currentTime = now.seconds
+        } else if seekLastGoodSeconds > 0 {
+            currentTime = seekLastGoodSeconds
+        }
         player.currentItem?.cancelPendingSeeks()
         player.pause()
         isSeekingInFlight = false
         isScrubbing = false
         shouldPlay = false
         seekPhase = nil
+        seekReverting = false
         pendingResumeAt = nil
         pendingSeekRecoveryAttempt = nil
         seekGeneration &+= 1
@@ -1243,10 +1551,12 @@ final class CustomPlayerController: ObservableObject {
         )
     }
 
-    /// 两次快照之间是否有真实进展（任一信号增长即算）：
+    /// 两次快照之间是否有任何信号变化（任一信号增长即算）：
     /// loadedTimeRanges 总时长、accessLog 累计字节/事件数、目标附近缓冲。
-    /// errorLog 条数增加不算进展——那是真故障信号（调用方据此可直接进恢复，
-    /// 这里只返回“无进展”，让恢复链接手）。
+    /// errorLog 条数增加不算进展——那是真故障信号。
+    /// 注意：这里只当“管道还活着”的负证据（见 sampleSeekProgress 的死管道判定）；
+    /// 任何信号增长都绝不当 seek 进展、绝不延长看门狗——旧代码拿它当延长依据，
+    /// 首帧后起播缓冲在旧播放点前方落袋也会算进展，是早拖卡死的放大器。
     private func hasSeekProgress(since previous: SeekProgressSnapshot, current: SeekProgressSnapshot) -> Bool {
         current.bufferedDuration > previous.bufferedDuration
             || current.totalBytesTransferred > previous.totalBytesTransferred
@@ -1259,15 +1569,45 @@ final class CustomPlayerController: ObservableObject {
     /// 注意：loadedTimeRanges/accessLog 只在分片完成时刷新，单个分片下载途中
     /// 纹丝不动——所以采样只能证明“有分片落袋”，不能证明“单片下载中”；
     /// 单片下载中的唯一保护是按实测网速算出的自适应预算，不是 2 秒采样。
+    /// 采样还做两件事（Claude）：① 目标持续已覆盖超 3 秒且 completion 不来
+    /// 就轻踢一次（只在 .seeking 阶段、只踢一次）；② 死管道判定——快照信号
+    /// 在阈值窗口内完全无变化才算管道死了（负证据专用）。
     private func sampleSeekProgress(_ item: AVPlayerItem) {
-        guard isSeekingInFlight, seekPhase != nil else { return }
+        guard isSeekingInFlight, let phase = seekPhase else { return }
         guard seekAppIsActive else { return }
         guard let previous = seekPreviousProgressSnapshot ?? seekProgressBaseline else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         let current = captureProgressSnapshot()
         if hasSeekProgress(since: previous, current: current) {
-            seekLastProgressUptime = ProcessInfo.processInfo.systemUptime
+            seekLastProgressUptime = now
         }
         seekPreviousProgressSnapshot = current
+
+        // ① 目标已覆盖但 completion 迟迟不来：超过 3 秒就是播放器状态问题，
+        // 轻踢一次（cancelPendingSeeks 后重发同一目标，不重建、不重置预算）。
+        // 只在 .seeking 阶段踢（waitingForPlayback 是 seek 已完成、等起播，
+        // 踢 seek 没有意义）；暂停态不踢。
+        if shouldPlay, !seekReverting, !seekKicked,
+           case .seeking = phase, isTimeBufferedNear(seekTarget) {
+            if let since = seekCoveredSinceUptime {
+                if now - since > Self.seekCoveredKickThresholdSeconds {
+                    seekKicked = true
+                    seekCoveredSinceUptime = nil
+                    item.cancelPendingSeeks()
+                    performSeek(to: seekTarget, phase: phase)
+                }
+            } else {
+                seekCoveredSinceUptime = now
+            }
+        } else {
+            seekCoveredSinceUptime = nil
+        }
+
+        // ② 死管道：自上次任何信号变化起超过阈值（预算的 60%，最多 15 秒），
+        // 且阈值窗口内快照完全无变化。变化只证明管道还活着，不证明 seek 在推进。
+        let lastChange = seekLastProgressUptime > 0 ? seekLastProgressUptime : seekStartUptime
+        let deadThreshold = min(seekBudgetSeconds * 0.6, 15)
+        seekDeadPipe = seekStartUptime > 0 && (now - lastChange > deadThreshold)
     }
 
     // MARK: - Seek 看门狗（只在前台计时）
@@ -1332,8 +1672,10 @@ final class CustomPlayerController: ObservableObject {
     }
 
     /// 切后台：看门狗暂停计时（冻结剩余秒数），不把后台时间算进 10 秒超时。
+    /// 两条 deadline（单次尝试/60 秒总账）也随后台时长顺延——只计前台时间。
     private func seekApplicationWillResignActive() {
         seekAppIsActive = false
+        seekBackgroundedUptime = ProcessInfo.processInfo.systemUptime
         if let deadline = seekWatchdogDeadline {
             seekWatchdogRemaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
         }
@@ -1344,9 +1686,18 @@ final class CustomPlayerController: ObservableObject {
 
     /// 回前台：seek 还在途就按剩余秒数续计看门狗。
     /// 给回前台后的网络/解码器至少 3 秒苏醒宽限，避免 0.1 秒剩余时间立刻误触发重建。
+    /// 后台时长不计入 seek 总账：两条 deadline 各顺延后台时长。
     private func seekApplicationDidBecomeActive() {
         seekAppIsActive = true
         guard isSeekingInFlight, seekPhase != nil else { return }
+        if let backgroundedAt = seekBackgroundedUptime {
+            let away = ProcessInfo.processInfo.systemUptime - backgroundedAt
+            if away > 0 {
+                seekAttemptDeadlineUptime += away
+                seekHardDeadlineUptime += away
+            }
+            seekBackgroundedUptime = nil
+        }
         seekWatchdogRemaining = max(seekWatchdogRemaining, Self.foregroundResumeMinGraceSeconds)
         scheduleSeekWatchdog(operation: seekGeneration, token: seekPhaseToken)
     }

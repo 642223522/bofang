@@ -89,7 +89,7 @@ struct DetailView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 case .webView:
                     if let webViewURL = playerVM.webViewURL {
-                        WebViewPlayerView(url: webViewURL, onClose: { isFullscreen = false; playerVM.closeWebView() }, onPlaying: { playerVM.markPlaying() }, onEmbedFailed: { playerVM.markEmbedFailed($0) }, onFullscreenChange: { isFullscreen = $0 }, retryNonce: playerVM.embedRetryNonce)
+                        WebViewPlayerView(url: webViewURL, onClose: { isFullscreen = false; playerVM.closeWebView() }, onPlaying: { playerVM.markPlaying() }, onEmbedFailed: { playerVM.markEmbedFailed($0) }, onFullscreenChange: { isFullscreen = $0 }, retryNonce: playerVM.embedRetryNonce, referer: playerVM.webViewReferer)
                             .aspectRatio(16.0 / 9.0, contentMode: .fit)
                             .background(Color.black)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -396,11 +396,19 @@ struct DetailView: View {
         downloadAlertMessage = "已加入下载，可在「我的 → 下载」里查看进度。"
         showDownloadAlert = true
         Task {
+            // item 9：当前线的头（Referer + 模块自定义头）带给下载器——
+            // avjoa 这类媒体 host 要 Referer 的站，没头下不下来。
+            // 快拼直链（无对应线）时 headers 为空，走老路。
+            let line = playerVM.lines.first(where: { $0.url == playerVM.currentURL?.absoluteString })
+            var headers = line?.headers ?? [:]
+            if let referer = line?.referer, !referer.isEmpty {
+                headers["Referer"] = referer
+            }
             if url.pathExtension.lowercased() == "m3u8"
                 || url.absoluteString.lowercased().contains("m3u8") {
-                await downloader.downloadHLS(url, title: item.title)
+                await downloader.downloadHLS(url, title: item.title, headers: headers)
             } else {
-                await downloader.downloadMP4(url, title: item.title)
+                await downloader.downloadMP4(url, title: item.title, headers: headers)
             }
         }
     }

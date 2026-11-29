@@ -2274,8 +2274,55 @@ enum AdStripScript {
 /// 的 contentDocument（跨域 iframe 读不到，try/catch 跳过）；播放器常把 video
 /// 藏在同源 iframe 里，只查顶层会漏。探针、播放/暂停、快进、全屏、零播踢一下共用。
 /// 注意：里面不能出现反引号或 ${}（会被 Swift 多行字符串插值误认）。
+/// 前贴片广告探针生效的嵌页 host（item 4）：只有 vid-snap-player.com 这类
+/// “广告层 #plScreen + 页面自带 #plSkip 跳过按钮”的宿主才开广告态识别与自动跳过；
+/// 别的嵌页（roshy 等）一律不开，探针时序一字不动。
+/// item 4 修订：vid-snap 页优先走页内 hook（document-start 注入，.page world）
+/// 的双媒体查找——正片代理 API（#content.currentTime 是 number 且有 paused，
+/// closed shadow root 也能用）→ open shadow root 里 query video → play-hook
+/// 登记（hook 住 HTMLMediaElement.prototype.play，所有播过的元素都登记在册）。
+/// hook 不在时（脚本还没跑）走下面的老分支当 fallback；非 vid-snap 页
+/// window.__vidSnap 是 undefined，直接走老逻辑，一字不动。
+private let prerollAdHosts: [String] = ["vid-snap-player.com"]
+
+private func isPrerollAdHost(_ host: String?) -> Bool {
+    guard let host = host?.lowercased(), !host.isEmpty else { return false }
+    return prerollAdHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+}
+
 private let findVideoJS = """
 (function(){
+  // vid-snap 系（item 4 修订）：正片在播是正信号，优先级高于广告层——
+  // 正片元素时间在走且没暂停时返回正片，不管 #plScreen 是什么状态；
+  // 否则广告层激活时返回广告 video（#plMedia），再否则返回正片（若已找到）。
+  // 绝不拿广告时间冒充正片时间（旧实现广告播完后 v 回落到 #plMedia，
+  // 时间显示冻住——探针假象的根源之一）。
+  try {
+    if (window.__vidSnap) {
+      var c = window.__vidSnap.contentVideo();
+      var ad = window.__vidSnap.adVideo();
+      var scr = document.getElementById('plScreen');
+      var layer = scr && scr.classList.contains('active');
+      if (c && !c.paused && c.currentTime > 0.3) return c;
+      if (layer && ad) return ad;
+      if (c) return c;
+      if (ad) return ad;
+    }
+  } catch (e) {}
+  // 老分支（hook 不在时的 fallback；roshy 等页没有 #plScreen，直接跳过）。
+  var adScreen = document.getElementById('plScreen');
+  if (adScreen) {
+    if (adScreen.classList.contains('active')) {
+      var adVideo = document.getElementById('plMedia');
+      if (adVideo) return adVideo;
+    }
+    try {
+      var c = document.getElementById('content');
+      if (c && c.shadowRoot) { var cv = c.shadowRoot.querySelector('video'); if (cv) return cv; }
+      var vp = document.querySelector('video-player');
+      if (vp && vp.shadowRoot) { var cv2 = vp.shadowRoot.querySelector('video'); if (cv2) return cv2; }
+    } catch (e) {}
+  }
   var v = document.querySelector('video');
   if (v) return v;
   var frames = document.querySelectorAll('iframe');
@@ -2290,6 +2337,106 @@ private let findVideoJS = """
   return null;
 })()
 """
+
+/// vid-snap 前贴片分阶段看门狗（item 4 修订，收敛设计）：
+/// 扁平总上限（旧 90 秒）分不清“慢但健康”和“死了”，改按 phase 分段。
+/// idle 10 秒（页已载完且有 video、一直没启动证据 → 失败；踢活的最后手段
+/// c.play() 在探针 JS 里更早（约 5 秒）已经试过，到这里还没启动就是真死了）；
+/// resolving 25 秒；广告时间 15 秒不动 → 卡死；单条广告 45 秒 cap；
+/// handoff 20 秒（自己点过跳过后 12 秒）；绝对 backstop 150 秒。
+/// phase == content 时停手（交给正常卡顿逻辑）。只对 vid-snap 开，
+/// EmbedProbeState 在 start() 建一个新实例，stop() 丢掉。
+@MainActor
+private final class EmbedWatchdog {
+    private let beganAt: Date
+    private var phase: String = "idle"
+    private var phaseEnteredAt: Date
+    private var slotKey: String = ""
+    private var slotEnteredAt: Date
+    private var idleSince: Date?
+    private var failed = false
+
+    init(beganAt: Date) {
+        self.beganAt = beganAt
+        self.phaseEnteredAt = beganAt
+        self.slotEnteredAt = beganAt
+    }
+
+    /// 每轮探针喂一次快照；返回失败原因（nil = 还活着）。只报一次。
+    func ingest(phase: String, pageLoaded: Bool, hasVideo: Bool,
+                adStallMs: Double, slotKey: String, skipClickedAtMs: Double,
+                now: Date = Date()) -> String? {
+        guard !failed else { return nil }
+        if phase != self.phase {
+            self.phase = phase
+            self.phaseEnteredAt = now
+        }
+        if slotKey != self.slotKey {
+            self.slotKey = slotKey
+            self.slotEnteredAt = now
+        }
+        // 正片在播：停手，不判失败（backstop 也不算——播了 150 秒是正常看片）。
+        if phase == "content" {
+            idleSince = nil
+            return nil
+        }
+        // 绝对 backstop：从探针开始算 150 秒（旧 90 秒总上限太紧：
+        // 16 秒 resolve + 60 秒广告后只剩约 14 秒给 manifest + 首段，不采用）。
+        if now.timeIntervalSince(beganAt) >= 150 {
+            failed = true
+            return "嵌页启动超时（150 秒），请点重试"
+        }
+        switch phase {
+        case "idle":
+            // 页没载完或 video 还没出来时不计时（慢页面不等死）；
+            // 页载完且有 video、一直没启动证据，才从那时起算 10 秒。
+            guard pageLoaded, hasVideo else {
+                idleSince = nil
+                return nil
+            }
+            if idleSince == nil { idleSince = now }
+            if let since = idleSince, now.timeIntervalSince(since) >= 10 {
+                failed = true
+                return "嵌页一直没启动（10 秒没反应），请点重试"
+            }
+            return nil
+        case "resolving":
+            idleSince = nil
+            if now.timeIntervalSince(phaseEnteredAt) >= 25 {
+                failed = true
+                return "前贴片广告一直没解析出来（25 秒），请点重试"
+            }
+            return nil
+        case "ad":
+            idleSince = nil
+            if adStallMs >= 15000 {
+                failed = true
+                return "前贴片广告卡住了（15 秒没进展），请点重试"
+            }
+            if now.timeIntervalSince(slotEnteredAt) >= 45 {
+                failed = true
+                return "单条前贴片广告超时（45 秒），请点重试"
+            }
+            return nil
+        case "handoff":
+            idleSince = nil
+            // 自己点过跳过：从点击起 12 秒；否则从进入 handoff 起 20 秒。
+            if skipClickedAtMs > 0 {
+                let clickedAt = Date(timeIntervalSince1970: skipClickedAtMs / 1000)
+                if now.timeIntervalSince(clickedAt) >= 12 {
+                    failed = true
+                    return "跳过广告后正片一直没出来（12 秒），请点重试"
+                }
+            } else if now.timeIntervalSince(phaseEnteredAt) >= 20 {
+                failed = true
+                return "广告结束、正片一直没出来（20 秒），请点重试"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+}
 
 /// JS 探针状态：每 0.5 秒读一次页内第一个 video 元素的 currentTime/duration/paused。
 /// 探不到 video（跨域 iframe、还没加载出 video）时 hasVideo=false，外层只显示状态文案。
@@ -2338,12 +2485,33 @@ final class EmbedProbeState: ObservableObject {
     /// 其余 → 正在加载。
     var statusText: String {
         if failedReported { return "嵌入播放失败" }
+        if embedStartUnconfirmed { return "点页面播放键继续" }
+        if adPlaying { return "广告中…" }
+        if prerollAdEnabled && vidSnapPhase == "resolving" { return "正在准备播放…" }
+        if prerollAdEnabled && vidSnapPhase == "handoff" { return "正在加载正片…" }
         if hasVideo { return "嵌入播放中" }
         if challengeRunning { return "正在验证…" }
         if warmingUp { return "正在预热验证…" }
         if pageLoaded { return "已加载，未出画面" }
         return "正在加载…"
     }
+    /// 前贴片广告是不是在播（item 4：只在 prerollAdEnabled 的 host 上置位；
+    /// phase == ad 时置位，状态文案显示“广告中…”）。
+    @Published var adPlaying = false
+    /// 本 URL 是不是开前贴片广告探针的 host（item 4：控制器按 url.host 置位，
+    /// 只对 vid-snap-player.com 生效；roshy 等一律 false，探针时序一字不动）。
+    var prerollAdEnabled = false
+    /// vid-snap 双媒体探针回传的当前 phase（item 4 修订）：idle / resolving /
+    /// ad / handoff / content。只在 prerollAdEnabled 的 host 上有意义；
+    /// 别的嵌页恒为 idle，statusText 不走上面的 vid-snap 分支，一字不动。
+    @Published var vidSnapPhase = "idle"
+    /// 启动未确认（item 4 修订）：3 次 #plStart 点击 + 最后手段 c.play()
+    /// 都没启动证据，探针不再自动踢，留页面真实播放按钮给用户点。
+    /// 只在 prerollAdEnabled 的 host 上置位。
+    @Published var embedStartUnconfirmed = false
+    /// 分阶段看门狗（item 4 修订）：start() 建新实例，stop() 丢掉；
+    /// 每轮探针喂一次快照，返回失败原因时 failEmbed。
+    private var embedWatchdog: EmbedWatchdog?
     /// 预热是不是正在跑（控制器在 ensureClearance 期间置 true，完事置 false）。
     @Published var warmingUp = false
     /// 主框架是不是已载完（控制器 didFinish 置 true，失败置 false）。
@@ -2365,6 +2533,10 @@ final class EmbedProbeState: ObservableObject {
     /// CF 挑战第一次被看到的时间；challengeReloaded=true 表示兜底已用过一次。
     private var challengeSince: Date?
     private var challengeReloaded = false
+    /// 响应头挑战信号（item 17③）：主框架响应带 cf-mitigated: challenge 时，
+    /// 导航代理记下时间；JS 信号还没跑出来之前也算挑战在跑。有 video 后清掉
+    ///（下面的 hasVideo 分支），stop() 也清。
+    var headerChallengeSeenAt: Date?
     /// 看门狗（run #20 F3）：loadStartedAt 是本页开始探的时间；
     /// lastVideoSeenAt 是上次探到 video 的时间（video 一度出现又消失时，
     /// 从消失算起）；reloadAt 是 12 秒兜底重载的时间；failedReported 保证
@@ -2383,7 +2555,9 @@ final class EmbedProbeState: ObservableObject {
 
     func start() {
         stop()
-        loadStartedAt = Date()
+        let now = Date()
+        loadStartedAt = now
+        embedWatchdog = EmbedWatchdog(beganAt: now)
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.probe() }
         }
@@ -2402,6 +2576,11 @@ final class EmbedProbeState: ObservableObject {
         scrubLockUntil = .distantPast
         didNudgeZeroPlay = false
         zeroVideoSeenAt = nil
+        adPlaying = false
+        vidSnapPhase = "idle"
+        embedStartUnconfirmed = false
+        embedWatchdog = nil
+        headerChallengeSeenAt = nil
         challengeRunning = false
         challengeReloaded = false
         challengeSince = nil
@@ -2451,8 +2630,102 @@ final class EmbedProbeState: ObservableObject {
               // 恒 null：再并上 webkitFullscreenElement 与 video 元素的
               // webkitDisplayingFullscreen，否则页内自带全屏按钮进全屏也探不到。
               var fs = !!(document.fullscreenElement || document.webkitFullscreenElement || (v && v.webkitDisplayingFullscreen));
-              if (!v) return JSON.stringify({cf: cf, cfTitle: cfTitle, fs: fs});
-              return JSON.stringify({t: v.currentTime, d: v.duration, p: v.paused, cf: cf, cfTitle: cfTitle, fs: fs});
+              // 双媒体探针（item 4 修订）：广告 video（#plMedia）和正片分开观测，
+              // 回传 phase（idle / resolving / ad / handoff / content）+ 双媒体快照。
+              // 正片查找优先级（hook 里实现）：host 代理 API → open shadow root →
+              // play-hook 登记；hook 不在时回落老逻辑。绝不拿广告时间冒充正片时间。
+              // 层灭 600ms 防抖：两支广告之间层可能短暂关开，别误判成 handoff。
+              var preroll = \(self.prerollAdEnabled ? "true" : "false");
+              var scr = null, layer = false, ad = null, c = null;
+              try {
+                scr = document.getElementById('plScreen');
+                layer = !!(scr && scr.classList.contains('active'));
+                if (window.__vidSnap) {
+                  ad = window.__vidSnap.adVideo();
+                  c = window.__vidSnap.contentVideo();
+                } else if (scr) {
+                  ad = document.getElementById('plMedia');
+                  c = (v && v !== ad) ? v : null;
+                } else {
+                  c = v;
+                }
+              } catch(e){}
+              // 持久态（跨 0.5 秒轮询）：进度时间戳、启动证据、踢活计数、正片开播锁存。
+              var S = window.__vidSnapProbe;
+              if (!S) { S = window.__vidSnapProbe = {adLast: 0, adProgAt: 0, cLast: 0, cProgAt: 0, contentStarted: false, layerOffAt: 0, adSeen: false, clicks: 0, lastClick: 0, didLastResort: false, lastResortAt: 0, startUnc: false, layerWasActive: false}; S.adProgAt = Date.now(); }
+              var now = Date.now();
+              var adCur = (ad && isFinite(ad.currentTime)) ? ad.currentTime : null;
+              var cCur = (c && isFinite(c.currentTime)) ? c.currentTime : null;
+              // 新广告槽开始（层由灭转亮）：广告进度计时清零，免得上一条的
+              // adStallMs 误判新广告刚开局就卡死。
+              if (layer && !S.layerWasActive) { S.adProgAt = now; S.adLast = (adCur !== null ? adCur : 0); }
+              S.layerWasActive = layer;
+              if (ad && adCur !== null && Math.abs(adCur - S.adLast) > 0.05) { S.adLast = adCur; S.adProgAt = now; }
+              if (c && cCur !== null && Math.abs(cCur - S.cLast) > 0.05) { S.cLast = cCur; S.cProgAt = now; }
+              if (cCur !== null && cCur > 0.3) S.contentStarted = true;
+              var contentPlaying = !!c && !c.paused && cCur !== null && cCur > 0.3 && (now - S.cProgAt) < 1500;
+              // 启动证据（任一即算）：用户真点过 #plStart（hook 的捕获监听，
+              // isTrusted 才算——合成点击不算）/ 广告层亮了 / 广告或正片时间
+              // 在走 / 我们点的那次让 #plStart 掉了 ready（handler 跑过才摘）。
+              var started = !!window.__vidSnapUserClickedStart || layer || (adCur !== null && adCur > 0) || (cCur !== null && cCur > 0);
+              var st = null;
+              try { st = document.getElementById('plStart'); } catch(e){}
+              if (S.clicks > 0 && st && !st.classList.contains('ready')) started = true;
+              // 启动踢活（只对 vid-snap）：#plStart 一可见就点，最多 3 次、
+              // 间隔 1.5 秒，直到看到启动证据。fixture 实证：handler 只查
+              // podStarted、不查 isTrusted，合成点击能过门。3 次都没启动证据：
+              // 最后手段——对正片元素 c.play() 一次；再 5 秒还没证据 → startUnc，
+              // 探针不再自动踢，留页面真实播放按钮给用户。不要等 2 秒才踢。
+              if (preroll && !started) {
+                try {
+                  var vis = !!st && st.getClientRects().length > 0;
+                  if (vis && S.clicks < 3 && now - S.lastClick > 1500) {
+                    S.clicks++; S.lastClick = now; st.click();
+                  } else if (S.clicks >= 3 && !S.didLastResort && c && c.paused) {
+                    S.didLastResort = true; S.lastResortAt = now;
+                    var r = c.play(); if (r && r.catch) r.catch(function(){});
+                  } else if (S.didLastResort && now - S.lastResortAt > 5000) {
+                    S.startUnc = true;
+                  }
+                } catch(e){}
+              }
+              if (layer) { S.adSeen = true; S.layerOffAt = 0; }
+              else if (S.adSeen && !S.layerOffAt) S.layerOffAt = now;
+              var phase;
+              if (contentPlaying) phase = 'content';
+              else if (layer) phase = 'ad';
+              else if (S.adSeen && S.layerOffAt && now - S.layerOffAt < 600) phase = 'ad';
+              else if (S.contentStarted) phase = 'content';
+              else if (S.adSeen) phase = 'handoff';
+              else if (started) phase = 'resolving';
+              else phase = 'idle';
+              // 主 video（底条/全屏共用）：正片在播优先；广告层在看广告；
+              // 否则正片；最后老逻辑。
+              var primary = null;
+              if (contentPlaying) primary = c;
+              else if (layer && ad) primary = ad;
+              else if (c) primary = c;
+              else primary = v;
+              var skipClickedAt = 0;
+              try { skipClickedAt = window.__vidSnapSkipClickedAt || 0; } catch(e){}
+              var slotKey = '';
+              try {
+                var lab = ''; var le = document.getElementById('plLabel'); if (le) lab = (le.textContent || '').trim();
+                var ssrc = (ad && (ad.currentSrc || ad.src)) || '';
+                slotKey = lab + '|' + ssrc + '|' + (window.__vidSnapPodGen || 0);
+              } catch(e){}
+              var snap = {cf: cf, cfTitle: cfTitle, fs: fs, phase: phase,
+                adCur: adCur, adPaused: ad ? !!ad.paused : true,
+                cCur: cCur, cPaused: c ? !!c.paused : true,
+                cDur: (c && isFinite(c.duration)) ? c.duration : 0,
+                cReady: c ? c.readyState : 0, cErr: (c && c.error) ? c.error.code : 0,
+                skipReady: false, skipClickedAt: skipClickedAt, startUnc: !!S.startUnc,
+                slotKey: slotKey, adStallMs: now - S.adProgAt,
+                cStallMs: S.cProgAt ? now - S.cProgAt : 0};
+              try { var sk = document.getElementById('plSkip'); if (sk) snap.skipReady = sk.classList.contains('ready'); } catch(e){}
+              if (!primary) return JSON.stringify(snap);
+              snap.t = primary.currentTime; snap.d = primary.duration; snap.p = primary.paused;
+              return JSON.stringify(snap);
             })();
             """
         ) { [weak self] result, _ in
@@ -2483,7 +2756,11 @@ final class EmbedProbeState: ObservableObject {
             // CF 质询处理：所有质询信号统一等 12 秒，让挑战 JS 自己完成
             //（iframe 里的勾选框我们点不到，立即 reload 会破坏挑战会话）；
             // 12 秒还没出 video 才关规则重载一次。只重载一次。
-            let cfRunning = (json["cf"] as? Bool) ?? false
+            // 响应头信号（item 17③）与 JS 信号取并集：主框架响应带
+            // cf-mitigated: challenge 时导航代理已记 headerChallengeSeenAt，
+            // JS 信号还没跑出来之前也算挑战在跑。
+            let jsCF = (json["cf"] as? Bool) ?? false
+            let cfRunning = jsCF || self.headerChallengeSeenAt != nil
             if cfRunning && !self.hasVideo {
                 if self.challengeSince == nil { self.challengeSince = Date() }
                 if let since = self.challengeSince,
@@ -2505,6 +2782,8 @@ final class EmbedProbeState: ObservableObject {
             self.hasVideo = true
             self.lastVideoSeenAt = Date()
             self.challengeRunning = false
+            // 有 video 了：响应头挑战信号清掉（item 17③），不然会一直当挑战在跑。
+            self.headerChallengeSeenAt = nil
             // 拖进度条锁：松手后 1.2 秒内不回写，避免探针把用户刚拖到的时间
             // 又 snap 回页内 video 还没 seek 完的旧时间。
             if !self.isScrubbing && Date() > self.scrubLockUntil {
@@ -2523,25 +2802,66 @@ final class EmbedProbeState: ObservableObject {
             self.paused = nowPaused
             self.wasPaused = nowPaused
             // video 一直在 0:00 且已暂停：2 秒后只踢一次 play()。
-            // 嵌页播放器常有"点了播放却停在 0:00"的假死，踢一次即可。
+            // 只对非 vid-snap 嵌页（roshy 等，老行为一字不动）；
+            // vid-snap 系的踢活在探针 JS 里（#plStart 最多 3 次 + 最后手段
+            // c.play()，item 4 修订），这里不再对 video 元素盲目 play()——
+            // 直接 v.play() 会绕过页面的广告 pod 顺序。
             let t = (json["t"] as? Double) ?? 0
-            if t < 0.5 && nowPaused {
-                if self.zeroVideoSeenAt == nil { self.zeroVideoSeenAt = Date() }
-                let seenFor = Date().timeIntervalSince(self.zeroVideoSeenAt ?? Date())
-                if !self.didNudgeZeroPlay && seenFor >= 2 {
-                    self.didNudgeZeroPlay = true
-                    webView.evaluateJavaScript(
-                        "var v=\(findVideoJS); if(v){ var p=v.play(); if(p && p.catch) p.catch(function(){}); }",
-                        completionHandler: nil
-                    )
+            if !self.prerollAdEnabled {
+                if t < 0.5 && nowPaused {
+                    if self.zeroVideoSeenAt == nil { self.zeroVideoSeenAt = Date() }
+                    let seenFor = Date().timeIntervalSince(self.zeroVideoSeenAt ?? Date())
+                    if !self.didNudgeZeroPlay && seenFor >= 2 {
+                        self.didNudgeZeroPlay = true
+                        webView.evaluateJavaScript(
+                            """
+                            (function(){
+                              try {
+                                if (window.videojs) {
+                                  var p = null;
+                                  try { p = videojs.getPlayer('plMedia'); } catch(e){}
+                                  if (!p) { try { p = videojs.getPlayer('player'); } catch(e){} }
+                                  if (p && p.play) { var r = p.play(); if (r && r.catch) r.catch(function(){}); return; }
+                                }
+                              } catch(e){}
+                              var v=\(findVideoJS); if(v){ var q=v.play(); if(q && q.catch) q.catch(function(){}); }
+                            })();
+                            """,
+                            completionHandler: nil
+                        )
+                    }
+                } else {
+                    self.zeroVideoSeenAt = nil
                 }
-            } else {
-                self.zeroVideoSeenAt = nil
+            }
+            // 前贴片广告态（item 4 修订）：探针 JS 每轮回传 phase（idle /
+            // resolving / ad / handoff / content），Swift 只做状态机 + 分阶段
+            // 看门狗。跳过由页内 MutationObserver 做（Swift 不再轮询点按钮），
+            // 踢活由探针 JS 做（#plStart 最多 3 次 + 最后手段）。
+            // 别的嵌页没有 phase 信号，下面全是 no-op。
+            if self.prerollAdEnabled {
+                let phase = (json["phase"] as? String) ?? "idle"
+                self.vidSnapPhase = phase
+                self.adPlaying = (phase == "ad")
+                self.embedStartUnconfirmed = (json["startUnc"] as? Bool) ?? false
+                let adStallMs = (json["adStallMs"] as? Double) ?? 0
+                let slotKey = (json["slotKey"] as? String) ?? ""
+                let skipClickedAtMs = (json["skipClickedAt"] as? Double) ?? 0
+                if let reason = self.embedWatchdog?.ingest(
+                    phase: phase, pageLoaded: self.pageLoaded, hasVideo: self.hasVideo,
+                    adStallMs: adStallMs, slotKey: slotKey, skipClickedAtMs: skipClickedAtMs
+                ) {
+                    self.failEmbed(reason)
+                }
             }
             // 页内 video 真在播（有 video、没暂停、时间在往前走）：报一次 onPlaying，
             // 外层调 markPlaying()，账本终局为“播放中”。只报一次（同一 URL）；
             // 挑战页/停着的 video 不报；拖动时 currentTime 冻结，不会误报。
-            if !nowPaused, !self.playingReported {
+            // vid-snap 系（item 4 修订）：只有正片在播（phase == content）才算，
+            // 广告在播不算播放成功——探针假象（正片在 shadow DOM 里播、旧探针
+            // 只看 #plMedia）就是把广告时间当成了播放。
+            let countsAsPlaying = !self.prerollAdEnabled || self.vidSnapPhase == "content"
+            if countsAsPlaying, !nowPaused, !self.playingReported {
                 let t = self.currentTime
                 if t > self.lastPlayingTime {
                     self.playingReported = true
@@ -2752,6 +3072,10 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
     private let url: URL
     private let probe: EmbedProbeState
     private let adStrip: Bool
+    /// 嵌页首次加载的 Referer（item 8）：建 VC 时从当前线路带进来；loadIfNeeded 每次
+    /// 换 URL 时调用方会传新的 referer，没传才用这个初始值。只用在首次加载的请求头上，
+    /// 后续导航 WebKit 自己带（不要每次导航都强行写 Referer，会干扰挑战页的重定向链）。
+    private let initialReferer: String?
     private var webView: WKWebView?
     private var loadedURL: URL?
     /// 上次见到的重试计数（run #36 P0-11）：retryNonce 变了=用户点了
@@ -2765,12 +3089,17 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
     private var navigationStartAt: Date?
     /// CF 兜底已关过广告规则：为 true 后不再装规则（堵异步编译完成又把规则装回去的竞态）。
     private var adRulesDisabled = false
+    /// 响应头挑战已记过诊断的 URL（item 17③）：每页只记一次，换 URL 时清掉。
+    private var headerChallengeLoggedFor: URL?
+    /// 内容进程被杀后已重载的次数（item 17③）：每页最多重载一次，换 URL 时清零。
+    private var processTerminateReloads = 0
 
-    init(url: URL, probe: EmbedProbeState, adStrip: Bool = true, initialRetryNonce: Int = 0) {
+    init(url: URL, probe: EmbedProbeState, adStrip: Bool = true, initialRetryNonce: Int = 0, referer: String? = nil) {
         self.url = url
         self.probe = probe
         self.adStrip = adStrip
         self.initialRetryNonce = initialRetryNonce
+        self.initialReferer = referer
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -2783,6 +3112,12 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         view.backgroundColor = .black
 
         let config = WKWebViewConfiguration()
+        // 数据仓必须是 .default()（item 17①，2026-11-29 核实）：持久化，
+        // 预热同步进来的 cf_clearance 才留得住；.nonPersistent() 的话每次进页
+        // 都丢 clearance、预热等于白做。以前这里没赋值（默认就是 .default()），
+        // 现在显式写死，防以后有人顺手改成 nonPersistent。
+        // 2026-11-28 研究原话：“持久化默认数据仓，绝不用 nonPersistent”。
+        config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.allowsInlineMediaPlayback = true
         // 画中画用户不要，关掉。
@@ -2824,12 +3159,137 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         config.userContentController.addUserScript(fullscreenScript)
         config.userContentController.add(self, name: "xspFullscreen")
 
+        // vid-snap 前贴片 hook（item 4 修订，document-start，.page world，
+        // forMainFrameOnly: false——嵌页在 wrapper iframe 里时脚本跑在嵌页自己
+        // 的上下文里；消息不用 handler，探针 0.5 秒轮询直接读页内全局变量）：
+        // ① hook HTMLMediaElement.prototype.play，登记所有播过的媒体元素
+        // （shadow DOM 开闭都能找到正片）；② MutationObserver 监听 #plSkip
+        // 的 class，ready 后 300ms 点一次（每 slot 只点一次，点后验状态变化）；
+        // ③ 捕获阶段监听 #plStart 的点击，分清用户真点（isTrusted）还是合成点击；
+        // ④ 监听 #plScreen 的 class，层由灭转亮时 pod 代际 +1（slot key 用）。
+        // 脚本开头按 host 自限 vid-snap-player.com，别的嵌页（roshy 等）
+        // 直接 return，一字不动；也不调 VASTClient / Video.js 私有 API。
+        let vidSnapScript = WKUserScript(source: """
+            (function(){
+              if (!/(^|\\.)vid-snap-player\\.com$/.test(location.hostname)) return;
+              if (window.__vidSnapHook) return;
+              window.__vidSnapHook = true;
+              window.__vidSnapSeen = [];
+              window.__vidSnapPodGen = 0;
+              try {
+                var origPlay = HTMLMediaElement.prototype.play;
+                HTMLMediaElement.prototype.play = function(){
+                  try { if (window.__vidSnapSeen.indexOf(this) < 0) window.__vidSnapSeen.push(this); } catch(e){}
+                  return origPlay.apply(this, arguments);
+                };
+              } catch(e){}
+              // 用户真点 #plStart 的证据（isTrusted 才算；合成点击不算）：
+              // 用户点过 #plStart，探针就不再合成点——0:00 持续就不是没启动的问题。
+              document.addEventListener('click', function(e){
+                try {
+                  if (e.target && e.target.closest && e.target.closest('#plStart')) {
+                    if (e.isTrusted) window.__vidSnapUserClickedStart = true;
+                  }
+                } catch(err){}
+              }, true);
+              // 双媒体查找（探针 / 底条 / 全屏共用）：
+              // 正片优先级 = host 代理 API（#content.currentTime 是 number 且有
+              // paused，closed shadow root 也能用）→ open shadow root 里 query
+              // video → play-hook 登记（除广告元素外第一个播过的）→ video-player。
+              window.__vidSnap = {
+                adVideo: function(){ try { return document.getElementById('plMedia'); } catch(e){ return null; } },
+                contentVideo: function(){
+                  try {
+                    var host = document.getElementById('content');
+                    if (host) {
+                      if (typeof host.currentTime === 'number' && 'paused' in host) return host;
+                      if (host.shadowRoot) { var v = host.shadowRoot.querySelector('video'); if (v) return v; }
+                    }
+                    var seen = window.__vidSnapSeen || [];
+                    var ad = document.getElementById('plMedia');
+                    for (var i = 0; i < seen.length; i++) { if (seen[i] !== ad) return seen[i]; }
+                    var vp = document.querySelector('video-player');
+                    if (vp && vp.shadowRoot) { var v2 = vp.shadowRoot.querySelector('video'); if (v2) return v2; }
+                  } catch(e){}
+                  return null;
+                }
+              };
+              // 跳过：MutationObserver 看 #plSkip 的 class，ready 后 300ms 点一次。
+              // slot key = label + 广告地址 + pod 代际，每 slot 只点一次；
+              // 点后 2.5 秒验：还 ready 且层还在 → 补发 pointerdown/pointerup
+              // 再点一次（fixture 里 plSkip 只监听 click，这一步正常走不到，纯防御）。
+              var skippedKey = null;
+              function slotKey(){
+                var label = '';
+                try { var l = document.getElementById('plLabel'); label = l ? (l.textContent || '').trim() : ''; } catch(e){}
+                var src = '';
+                try { var a = document.getElementById('plMedia'); src = (a && (a.currentSrc || a.src)) || ''; } catch(e){}
+                return label + '|' + src + '|' + (window.__vidSnapPodGen || 0);
+              }
+              function trySkip(){
+                try {
+                  var skip = document.getElementById('plSkip');
+                  var scr = document.getElementById('plScreen');
+                  if (!skip || !scr || !scr.classList.contains('active')) return;
+                  if (!skip.classList.contains('ready')) return;
+                  var r = skip.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) return;
+                  var key = slotKey();
+                  if (skippedKey === key) return;
+                  skippedKey = key;
+                  window.__vidSnapSkipClickedAt = Date.now();
+                  setTimeout(function(){
+                    try { skip.click(); } catch(e){}
+                    setTimeout(function(){
+                      try {
+                        if (skippedKey === key && skip.classList.contains('ready') && scr.classList.contains('active')) {
+                          ['pointerdown', 'pointerup'].forEach(function(t){ skip.dispatchEvent(new PointerEvent(t, {bubbles: true})); });
+                          skip.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+                        }
+                      } catch(e){}
+                    }, 2500);
+                  }, 300);
+                } catch(e){}
+              }
+              function armObservers(){
+                try {
+                  var s = document.getElementById('plSkip');
+                  if (s) {
+                    var mo = new MutationObserver(function(){ trySkip(); });
+                    mo.observe(s, {attributes: true, attributeFilter: ['class']});
+                  }
+                  var scr = document.getElementById('plScreen');
+                  if (scr) {
+                    var layerWasActive = scr.classList.contains('active');
+                    var mo2 = new MutationObserver(function(){
+                      try {
+                        var nowActive = scr.classList.contains('active');
+                        if (nowActive && !layerWasActive) window.__vidSnapPodGen = (window.__vidSnapPodGen || 0) + 1;
+                        layerWasActive = nowActive;
+                      } catch(e){}
+                    });
+                    mo2.observe(scr, {attributes: true, attributeFilter: ['class']});
+                  }
+                } catch(e){}
+              }
+              if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', armObservers);
+              else armObservers();
+              trySkip();
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false, contentWorld: .page)
+        config.userContentController.addUserScript(vidSnapScript)
+
         // 在屏铁律：解流/过墙用的 WebView 必须全尺寸在屏——四边约束铺满父视图，
         // 绝不宽高 0、绝不移出视图树、绝不 alpha=0（隐藏会被质询判 headless 而
         // 无限刷新）。frame 用 .zero 只是建视图时的占位，约束会把它撑满；
         // 要遮住质询页用上层原生 Loading 遮罩（WebViewPlayerView 的 challengeRunning
         // 层）盖住它，而不是隐藏它。只在 teardown 时才移出视图（停播/离开页）。
         let webView = WKWebView(frame: .zero, configuration: config)
+        #if DEBUG
+        // item 4 修订留的缺口：30 秒控制台实验（读 #content.currentTime、
+        // Hls.isSupported()）要 Safari 检查器能连上，DEBUG 构建才开。
+        webView.isInspectable = true
+        #endif
         webView.customUserAgent = NetConstants.iPhoneUserAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -2882,7 +3342,7 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
     /// 预热只在后台并行跑（给播放 WebView 预种 cf_clearance cookie，
     /// 完事不改已在加载的页面）。以前：没 clearance 就先暖 3×10 秒，
     /// 暖完才加载——白屏 10–30 秒就是这么来的。
-    func loadIfNeeded(url: URL, retryNonce: Int = 0) {
+    func loadIfNeeded(url: URL, retryNonce: Int = 0, referer: String? = nil) {
         // teardown 后 webView 已是 nil：直接早退，绝不把 loadedURL 重新写回非空、
         // 也不碰探针状态（updateUIViewController 的异步闭包可能在 teardown
         // 之后才跑到这里）。
@@ -2896,6 +3356,12 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         lastRetryNonce = retryNonce
         loadedURL = url
         navigationStartAt = Date()
+        // 换页/重试：响应头挑战诊断与进程被杀重载计数都归零（按页算，不跨页累加）。
+        headerChallengeLoggedFor = nil
+        processTerminateReloads = 0
+        // 前贴片广告探针开关（item 4）：按本次 URL 的 host 置位，只对
+        // vid-snap-player.com 生效；别的嵌页一律 false，探针时序一字不动。
+        probe.prerollAdEnabled = isPrerollAdHost(url.host)
         // 上一页关掉广告规则后换了新 URL：规则重新开，新的一页重新评估。
         adRulesDisabled = false
         // 强制重试 / 换页时：上一页可能走 reloadWithoutRules() 清空了规则，
@@ -2911,8 +3377,9 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         // 触发的 viewDidLoad 会在 SwiftUI 视图更新期内同步调到这里，直接写
         // 会撞“Publishing changes from within view updates”。
         DispatchQueue.main.async { [weak self] in guard let self, self.webView != nil else { return }; self.probe.pageLoaded = false }
-        // 立即加载（不等预热）。
-        load(request: url)
+        // 立即加载（不等预热）。首次加载带 Referer（item 8）：调用方没传就用建 VC 时的
+        // 初始值；reloadWithoutRules() 的 webView.reload() 会重放首次请求，Referer 跟着走。
+        load(request: url, referer: referer ?? initialReferer)
         // 预热并行跑：只做 cookie 预种，不挡加载、不改页面。
         if let host = url.host, CloudflareWarmup.needsWarmup(host: host) {
             DispatchQueue.main.async { [weak self] in guard let self, self.webView != nil else { return }; self.probe.warmingUp = true }
@@ -2922,9 +3389,15 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         }
     }
 
-    private func load(request url: URL) {
+    /// 首次加载（item 8）：referer 非空时在请求头上带 Referer（线路 referer 优先，
+    /// 否则当前帖页）；后续导航一律不由这里写（WebKit 自己带）。UA 已在 viewDidLoad
+    /// 对齐成 iPhone UA（customUserAgent），这里只差 Referer。
+    private func load(request url: URL, referer: String? = nil) {
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.assumesHTTP3Capable = false
+        if let referer, !referer.isEmpty {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
         webView?.load(request)
     }
 
@@ -2998,6 +3471,79 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         NetworkDiagnostics.record(event)
     }
 
+    /// 主框架响应头挑战判定（item 17③）：认 `cf-mitigated: challenge` 响应头，
+    /// 不要嗅探 "Just a moment" HTML（503 也可能是挑战）。WordPressHTTP.isChallenge
+    /// 是收紧过的判定（cf-mitigated 含 challenge 即挑战；或 403/503 + HTML +
+    /// cf-ray/server 信号）。命中时给探针记一个响应头信号（JS 信号还没跑出来
+    /// 之前也算挑战在跑），并记一条 .waf 诊断（每页一次）。
+    /// 注意：只认主框架响应；子框架（广告 iframe 等）的 403 不算。
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        defer { decisionHandler(.allow) }
+        guard navigationResponse.isForMainFrame,
+              WordPressHTTP.isChallenge(response: navigationResponse.response) else { return }
+        probe.headerChallengeSeenAt = Date()
+        guard headerChallengeLoggedFor != webView.url else { return }
+        headerChallengeLoggedFor = webView.url
+        let event = NetworkDiagEvent(
+            id: UUID(),
+            at: Date(),
+            source: "webview",
+            method: "GET",
+            host: webView.url?.host ?? "",
+            sanitizedPath: NetworkDiagEvent.sanitizePath(from: webView.url ?? loadedURL ?? url),
+            networkClass: PlaybackLedger.networkClass,
+            phase: .waf,
+            statusCode: (navigationResponse.response as? HTTPURLResponse)?.statusCode,
+            errorDomain: nil,
+            errorCode: nil,
+            errorSummary: "嵌页响应带 cf-mitigated: challenge，判定为 Cloudflare 质询",
+            remoteAddress: nil,
+            protocolName: nil,
+            reusedConnection: false,
+            proxyConnection: false,
+            dnsMs: nil,
+            tcpMs: nil,
+            tlsMs: nil,
+            ttfbMs: nil,
+            totalMs: 0
+        )
+        NetworkDiagnostics.record(event)
+    }
+
+    /// 内容进程被系统杀掉（item 17③）：重载当前页一次（超过一次交给看门狗报失败，
+    /// 不循环重载）。reload() 重放首次请求（含 Referer，item 8），不经过
+    /// loadIfNeeded 的去重。进程死的时候探针的 evaluateJavaScript 拿不到结果，
+    /// 看门狗那条路（JS 求值失败也跑 checkWatchdog）会兜底。
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        processTerminateReloads += 1
+        guard processTerminateReloads <= 1 else { return }
+        let event = NetworkDiagEvent(
+            id: UUID(),
+            at: Date(),
+            source: "webview",
+            method: "GET",
+            host: webView.url?.host ?? "",
+            sanitizedPath: NetworkDiagEvent.sanitizePath(from: webView.url ?? loadedURL ?? url),
+            networkClass: PlaybackLedger.networkClass,
+            phase: .transport,
+            statusCode: nil,
+            errorDomain: nil,
+            errorCode: nil,
+            errorSummary: "WebView 内容进程被系统杀掉，已重载一次",
+            remoteAddress: nil,
+            protocolName: nil,
+            reusedConnection: false,
+            proxyConnection: false,
+            dnsMs: nil,
+            tcpMs: nil,
+            tlsMs: nil,
+            ttfbMs: nil,
+            totalMs: 0
+        )
+        NetworkDiagnostics.record(event)
+        webView.reload()
+    }
+
     /// 主框架导航：只放行嵌页自己（当前播的嵌页 host 及其子域）或 dood 家各门面；
     /// 广告点一下想把主框架跳去别的站时拦住。子框架导航一律放行（播放器 iframe 要加载）。
     /// window.open / target=_blank 的新窗口（targetFrame == nil）一律拦；
@@ -3042,9 +3588,12 @@ struct EmbedWebView: UIViewControllerRepresentable {
     var adStrip: Bool = true
     /// 嵌入重试计数（WebViewPlayerView 从 retryNonce 透传）：变了就强制重载同一 URL。
     var retryNonce: Int = 0
+    /// 嵌页首次加载的 Referer（item 8）：ViewModel 的 webViewReferer（线路 referer
+    /// 优先，否则当前帖页）；换 URL 时随新线路更新。
+    var referer: String? = nil
 
     func makeUIViewController(context: Context) -> EmbedWebViewController {
-        EmbedWebViewController(url: url, probe: probe, adStrip: adStrip, initialRetryNonce: retryNonce)
+        EmbedWebViewController(url: url, probe: probe, adStrip: adStrip, initialRetryNonce: retryNonce, referer: referer)
     }
 
     func updateUIViewController(_ uiViewController: EmbedWebViewController, context: Context) {
@@ -3057,7 +3606,7 @@ struct EmbedWebView: UIViewControllerRepresentable {
         // guard let webView 也是第二道防线）。
         DispatchQueue.main.async { [weak uiViewController] in
             guard let uiViewController else { return }
-            uiViewController.loadIfNeeded(url: url, retryNonce: retryNonce)
+            uiViewController.loadIfNeeded(url: url, retryNonce: retryNonce, referer: referer)
         }
     }
 
@@ -3099,12 +3648,14 @@ struct WebViewPlayerView: View {
     /// 嵌入重试计数（DetailView 从 ViewModel 传）：变了就把探针整套状态清掉重开，
     /// 同一 URL 重试也有新鲜的看门狗窗口。
     var retryNonce: Int = 0
+    /// 嵌页首次加载的 Referer（item 8）：DetailView 从 ViewModel.webViewReferer 传。
+    var referer: String? = nil
 
     @StateObject private var probe = EmbedProbeState()
 
     var body: some View {
         ZStack {
-            EmbedWebView(url: url, probe: probe, adStrip: adStrip, retryNonce: retryNonce)
+            EmbedWebView(url: url, probe: probe, adStrip: adStrip, retryNonce: retryNonce, referer: referer)
             // 质询进行中：顶部小胶囊提示，不盖全屏、不拦手势
             //（Cloudflare 复选框在下面，用户要能点到“我是人类”；
             // 点画面切底条显隐走 WKWebView 上的原生手势，不走 SwiftUI
@@ -3129,7 +3680,12 @@ struct WebViewPlayerView: View {
             }
             VStack {
                 Spacer()
-                if probe.controlsVisible {
+                // 挑战进行中不显示底条（item 17⑤）：还没 video，没东西可控；
+                // 底条贴在屏幕底部，会盖住挑战页下半部分——Turnstile 勾选框
+                // 必须点得到。挑战一过（video 出现 → challengeRunning 变 false）
+                // 底条自动回来。质询胶囊本身已是 allowsHitTesting(false)，
+                // 点按会穿透到下面的 WebView。
+                if probe.controlsVisible && !probe.challengeRunning {
                     PlayerControlBar(
                         isPlaying: !probe.paused,
                         currentTime: probe.currentTime,
