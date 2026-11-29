@@ -90,11 +90,6 @@ final class CustomPlayerController: ObservableObject {
     /// handleItemStatus 里做“skip ≥ 总时长 → 从 0:00 播”的守卫；
     /// 续播/切线/拖动的目标不走这条。随 pendingResumeAt 同生同灭。
     private var pendingResumeIsContentStart = false
-    /// 403/401 重铸专用续播点（§0 窄门控）：只有 handleItemFailure 在
-    /// 403/401 时置（同会话同代内有效）；load() 消费一次即清；新会话
-    /// 时清。通用 load 路径只对 .readyToPlay 的前项续播，.failed 的
-    /// 前项没有它一律不续播。
-    private var recastResumeAt: CMTime?
     private var didMarkPlayingURL: URL?
     private var didMarkFailedURL: URL?
     private var currentItem: AVPlayerItem?
@@ -337,19 +332,19 @@ final class CustomPlayerController: ObservableObject {
             didMarkFailedURL = nil
         }
         // 新片/新一集（generation 变了）从 0:00 起；同片切线保当前进度。
-        // §0 窄门控（2026-11-29 20:44，用户定）：通用路径只对 .readyToPlay
-        // 的前项续播；.failed 的前项只认 recastResumeAt——那是 403/401
-        // 重铸专用的显式标志（handleItemFailure 在 403/401 时置，同会话
-        // 同代内有效，消费一次即清；前项已被 unloadCurrentItem 拆掉时
-        // 也凭它续播）；没有它，失败后新线从 0:00 起。旧的
-        // item.status != .unknown 放宽已收掉（它连 .failed 的非 403
-        // 失败也续播，分不清重铸恢复和普通失败）。
+        // §0 窄门控（2026-11-29 20:44，用户定）+ C-P1c：通用路径只对
+        // .readyToPlay 的前项续播；.failed 的前项只认 Playback 的待消费重铸
+        // 续播点（pendingRecastResumeSeconds）——那是 403/401 重铸专用的显式
+        // 标志，只有 attemptNonKeyRecast 成功、切到重铸线时才置（秒数 + 重铸线
+        // URL 一起记，load() 只在加载这条重铸线时才消费一次）；重铸失败走梯子
+        // 时不置，梯子线从 0:00 起。旧的 item.status != .unknown 放宽已收掉
+        //（它连 .failed 的非 403 失败也续播，分不清重铸恢复和普通失败）。
         let generation = viewModel.playGeneration
         let isNewSession = generation != lastGeneration
         lastGeneration = generation
         if isNewSession {
             // 新会话：重铸标志作废（不是同一部片/同一集的失败恢复）。
-            recastResumeAt = nil
+            viewModel.clearPendingRecastResume()
         }
         var resumeAt: CMTime? = nil
         var resumeIsContentStart = false
@@ -359,14 +354,12 @@ final class CustomPlayerController: ObservableObject {
                 if t.seconds.isFinite && t.seconds > 1 {
                     resumeAt = t
                 }
-            } else if let recast = recastResumeAt {
-                // 403/401 重铸恢复：失败点就是续播点（currentTime 冻在失败点；
-                // 前项已被拆掉时也一样，标志里存的就是失败点）。
-                resumeAt = recast
+            } else if let seconds = viewModel.consumePendingRecastResume(for: url) {
+                // 403/401 重铸恢复：失败点就是续播点（handleItemFailure 算的
+                // 失败时刻；前项已被拆掉时也一样，标志里存的就是失败点）。
+                resumeAt = CMTime(seconds: seconds, preferredTimescale: 600)
             }
         }
-        // 消费一次即清（无论这次用没用上——同代内只认一次重铸续播）。
-        recastResumeAt = nil
         // item 18 方案 A（MissAV 片头跳过）——§0 评估（2026-11-29 20:44，
         // 用户定“有更好就改”，三候选比过）：
         // (1) 现状（pendingResumeAt 精确 seek）就是最优：replaceItem
@@ -921,18 +914,29 @@ final class CustomPlayerController: ObservableObject {
         // 传给 markFailed 做 404 判定：404 不走同线引擎升级，直接切备用线。
         let httpStatusCode = (errorEvent?.errorStatusCode).flatMap { $0 > 0 ? $0 : nil }
             ?? viewModel.resourceLoader?.lastFailureStatusCode
-        // §0 窄门控：403/401 才置 recastResumeAt——Playback.markFailed 的
-        // 重铸分支只认 403/401（且非密钥层、播中、有重铸 link、未重铸过）；
-        // 其它失败（404 等）不置，梯子切到的下一条线从 0:00 起。
-        // 失败点只认 >1 秒的（0:00 附近失败本来就从头播）。
-        if httpStatusCode == 403 || httpStatusCode == 401 {
-            let t = player.currentTime()
-            if t.seconds.isFinite && t.seconds > 1 {
-                recastResumeAt = t
+        // 本次失败自己的 HTTP 状态码（C-P1c）：errorLog 的 errorStatusCode 优先；
+        // 拦截器线的失败 errorLog 里没有 HTTP 状态（loader finish 时给的是自定义域
+        // NSError），这时取 item.error——domain 是 HLSResourceLoader 时 code 就是
+        // 本次失败的 HTTP 状态（httpError/keyAuthError 构造时 code = status）。
+        // 不用 loader 的 lastFailureStatusCode：那是本线最近一次失败 fetch 的记录，
+        // 播单重载 403 被容忍后仍残留，会让之后无关的失败误走重铸。
+        // 只传给 markFailed 的重铸判定用；404 判定仍用上面带 loader 兜底的那个。
+        let ownStatusCode: Int? = {
+            if let code = (errorEvent?.errorStatusCode).flatMap({ $0 > 0 ? $0 : nil }) { return code }
+            if let nsError = item.error as NSError?, nsError.domain == "HLSResourceLoader", nsError.code > 0 {
+                return nsError.code
             }
-        }
+            return nil
+        }()
+        // 重铸续播候选点（C-P1c）：只算、不置——置不置由 markFailed 的重铸分支
+        // 决定（见 Playback.pendingRecastResumeSeconds）：失败点只认 >1 秒的
+        //（0:00 附近失败本来就从头播）。
+        let recastCandidateSeconds: Double? = {
+            let t = player.currentTime()
+            return (t.seconds.isFinite && t.seconds > 1) ? t.seconds : nil
+        }()
         let detail = item.error?.localizedDescription ?? "未知错误"
-        viewModel.markFailed("这条线路播放失败（\(detail)）", httpStatusCode: httpStatusCode, failedURL: url)
+        viewModel.markFailed("这条线路播放失败（\(detail)）", httpStatusCode: httpStatusCode, ownHttpStatusCode: ownStatusCode, recastCandidateSeconds: recastCandidateSeconds, failedURL: url)
     }
 
     /// 播到片尾：停在 0:00（不循环、不续播），控制条常显，等用户再点播放。
