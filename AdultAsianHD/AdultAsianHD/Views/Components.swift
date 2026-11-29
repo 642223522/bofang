@@ -98,7 +98,9 @@ enum CryptoImage {
     /// 安全：调用方在前两步已排除明文图；XOR 结果必须过 looksLikeImage
     /// 才算成功，明文图永远走不到这里、也解密不出合法图头。
     static func isXORCoverURL(_ urlString: String) -> Bool {
-        if urlString.contains("_xfile.") { return true }
+        // 只看 path：query 串里的 `_xfile.` 不算（防误判）；`_xfile` 后不要求
+        // 有点（`_xfile?x=1` / 末尾 `_xfile` 也算）。
+        if let path = URL(string: urlString)?.path, path.contains("_xfile") { return true }
         guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
         return host == "aiai.tplxbj.cn" || host.hasSuffix(".aiai.tplxbj.cn")
     }
