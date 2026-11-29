@@ -339,12 +339,17 @@ struct PlayLine: Hashable {
     /// 模块给的 Cookie（拦截器给子请求带 Cookie 头用；朋友三模块现在不给）。
     /// 与 headers 同款原因：声明处不给默认值。
     let cookie: String?
+    /// item 18 方案 A（MissAV 片头跳过）：正片起点（秒），模块声明。
+    /// 只有拼了片头的站才填（如 missav 约 28 秒）；nil = 不跳过。
+    /// 播放器在新会话起播后 seek 一次到该点，失败静默回落到 0:00。
+    /// 注意：声明处不给默认值（默认值在下方显式 init 的参数里）。
+    let skipToSeconds: Double?
 
     /// 显式 init（不依赖编译器合成的 memberwise init）：
     /// 构建 #38/#39 在 Xcode 27.2 上报 "extra argument 'playerHint' in call"，
     /// 而 Models.swift 明明有该字段、构建机签出与缓存都已核实无误；
     /// 显式写出 init 后调用点不再依赖合成行为。
-    init(name: String, url: String, description: String, playerHint: String? = nil, referer: String? = nil, adStrip: Bool = false, headers: [String: String]? = nil, cookie: String? = nil) {
+    init(name: String, url: String, description: String, playerHint: String? = nil, referer: String? = nil, adStrip: Bool = false, headers: [String: String]? = nil, cookie: String? = nil, skipToSeconds: Double? = nil) {
         self.name = name
         self.url = url
         self.description = description
@@ -353,6 +358,7 @@ struct PlayLine: Hashable {
         self.adStrip = adStrip
         self.headers = headers
         self.cookie = cookie
+        self.skipToSeconds = skipToSeconds
     }
 }
 

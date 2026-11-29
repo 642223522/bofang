@@ -58,7 +58,10 @@ private struct CachedResponse {
 /// 一次上游拉取的上下文（一个 URLSessionDataTask 对应一个）。
 /// headersSent 前是“还没给 AVPlayer 发过任何字节”：失败时还能改发 502；
 /// 一旦发过头，失败只能断连（AVPlayer 自己按失败走）。
-private final class ProxyFetchContext {
+/// 上游拉取上下文（Task 制：runUpstreamFetch 拥有，stop() 取消）。
+/// @unchecked Sendable：跨队列字段（waiters/headersSent/fetchTask）
+//  只经 server 的 stateLock 碰；其余字段只在单个 fetch Task 里读写。
+private final class ProxyFetchContext: @unchecked Sendable {
     let connection: NWConnection
     let queue: DispatchQueue
     let mapping: ProxyMapping
@@ -67,12 +70,18 @@ private final class ProxyFetchContext {
     let requestRange: String?
     /// 拉取开始时的网络类（直连/代理）：完成时再读可能已经换网了，诊断要记开始时的。
     let networkClassAtStart: String
+    /// Task 制上游拉取（runUpstreamFetch）：stop() 经它取消（只断连接不够，
+    /// 停在 for-await 里的 Task 要靠取消唤醒）。
+    var fetchTask: Task<Void, Never>?
     var response: HTTPURLResponse?
     var receivedBytes = 0
     /// 小响应才攒 body（播单要改写、密钥要原样服务）；超 8MB 即放弃缓存、只流式转发。
     var body = Data()
     var cacheable = true
     var headersSent = false
+    /// item 5 B-tier：本次拉取已用过一次代理层刷新（每 fetch 最多刷一次，
+    /// 刷新失败也不再试——AVPlayer 403 后由 A 档重铸接手）。
+    var refreshUsed = false
     /// 流式模式（分片/MAP）：头一到就发、body 边收边发；缓冲模式（播单/变体/密钥）：
     /// 收齐再改写/再发。
     let streamMode: Bool
@@ -177,8 +186,35 @@ final class LoopbackProxyServer: NSObject {
 
     /// headers：拦截器同款身份头（iPhone UA + Referer + 模块自定义头 + Cookie），
     /// 代理给每个上游请求带；AVPlayer 只认回环地址，看不到这些头。
-    init(headers: [String: String]) {
+    /// cookieScope（item 10）：上游请求走 DoH 时按该 scope 播种/写仓；
+    /// playlistCache（item 7④）：首取的播单原文按原始 URL 存入，供重建复用。
+    /// refreshHandler（item 5 B-tier）：代理层 403 刷新回调（ViewModel 的
+    /// proxyRefreshHandler：旧上游 URL + 分片 media-sequence → 新上游 URL
+    /// 或 nil）。nil = 不刷新。
+    private let cookieScope: String?
+    private let playlistCache: PlaylistTextCache?
+    private let refreshHandler: ((URL, Int?) async -> URL?)?
+    /// item 14：首帧区间缓存（MP4 入口经代理时，预取的 moov/首关键帧区间）。
+    private let rangeCache = RangeIntervalCache()
+    /// item 5 B-tier：分片 token → media-sequence 序号（改写播单时记；
+    /// 刷新时按序号对齐新播单里的同一分片；VOD 用序号对齐足够）。
+    private var segmentMediaSequence: [String: Int] = [:]
+    /// item 5 B-tier：token → 在途刷新 Task（并发 403 只刷一次，其余等它）。
+    private var refreshTasks: [String: Task<URL?, Never>] = [:]
+    /// item 5 B-tier：已刷过的旧上游 URL（每上游只刷一次；映射的上游变了
+    /// 之后才允许再刷）。
+    private var refreshedUpstreams: Set<String> = []
+    /// item 5 B-tier：token → 主动刷新定时器（TTL 剩约 20% 时刷播单）。
+    private var proactiveRefreshTasks: [String: Task<Void, Never>] = [:]
+    /// item 14：已预取过的入口 URL（每视频一次）。
+    private var prefetchedEntryURLs: Set<String> = []
+    private var firstFramePrefetchTask: Task<Void, Never>?
+
+    init(headers: [String: String], cookieScope: String? = nil, playlistCache: PlaylistTextCache? = nil, refreshHandler: ((URL, Int?) async -> URL?)? = nil) {
         self.headers = headers
+        self.cookieScope = cookieScope
+        self.playlistCache = playlistCache
+        self.refreshHandler = refreshHandler
         super.init()
     }
 
@@ -223,6 +259,27 @@ final class LoopbackProxyServer: NSObject {
         restartHandler = handler
     }
 
+    /// 监听是否已就绪（boundPort > 0 且未停）。HLSResourceLoader 在改写
+    /// 分片 URL 前查它——没就绪的段回落直连，不阻塞播单。
+    var isReady: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return boundPort > 0 && !stopped
+    }
+
+    /// 等监听就绪（轮询 50ms，最多等 timeout 秒）。start(completion:) 的
+    /// 回调只调一次且调用方未必在等——HLSResourceLoader 建完代理后用它等，
+    /// 超时即放弃（段回落直连），不永久挂起。
+    func waitUntilReady(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        while Date() < deadline {
+            if isReady { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            if Task.isCancelled { return isReady }
+        }
+        return isReady
+    }
+
     /// 停掉一切：监听、会话、在途连接；映射与缓存随 server 一起释放。
     /// ViewModel 换线/停播时调；deinit 也会调（defensive）。
     func stop() {
@@ -235,12 +292,23 @@ final class LoopbackProxyServer: NSObject {
         let listener = self.listener
         let session = self.session
         let connections = self.connections
+        // item 7②：Task 制上游拉取（在途的 stream()/data()）一并取消——
+        // 只断连接不够，fetch Task 停在 for-await 里要靠取消唤醒。
+        let fetchTasks = inFlightByKey.values.compactMap { $0.fetchTask }
+        // item 5 B-tier / item 14：在途的主动刷新定时器与首帧预取一并取消。
+        let proactiveTasks = Array(proactiveRefreshTasks.values)
+        proactiveRefreshTasks.removeAll()
+        let prefetch = firstFramePrefetchTask
+        firstFramePrefetchTask = nil
         self.listener = nil
         self.session = nil
         self.connections = []
         stateLock.unlock()
         listener?.cancel()
         session?.invalidateAndCancel()
+        for task in fetchTasks { task.cancel() }
+        for task in proactiveTasks { task.cancel() }
+        prefetch?.cancel()
         for connection in connections {
             connection.cancel()
         }
@@ -366,7 +434,9 @@ final class LoopbackProxyServer: NSObject {
     }
 
     /// 上游 URL → 回环 URL（注册映射 + 记期望账本）。
-    private func loopbackURL(for upstream: URL, kind: BookKind) -> URL? {
+    /// internal（非 private）：HLSResourceLoader 的按 host 分流要给判代理的
+    /// 分片铸回环 URL（分片代理服务器由 loader 拥有，见 item 7③）。
+    func loopbackURL(for upstream: URL, kind: BookKind) -> URL? {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard boundPort > 0 else { return nil }
@@ -378,6 +448,9 @@ final class LoopbackProxyServer: NSObject {
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         mappings[token] = ProxyMapping(token: token, upstream: upstream, kind: kind)
         mappingsByUpstream[key] = token
+        // item 5 B-tier：播单/变体映射排主动刷新（TTL 剩约 20% 时刷；
+        // 分片跟着播单走，不单独排）。此时已持有 stateLock。
+        scheduleProactiveRefreshIfNeeded(token: token, upstream: upstream)
         expectedBook.append(LedgerBookEntry(
             token: String(token.prefix(8)),
             kind: kind,
@@ -581,6 +654,12 @@ final class LoopbackProxyServer: NSObject {
 
     private func decideFetch(mapping: ProxyMapping, range: String?, connection: NWConnection, queue: DispatchQueue) -> FetchDecision {
         stateLock.lock()
+        // item 14：区间缓存——MP4 入口预取的 moov/首关键帧区间完整覆盖
+        // 本次 Range 且总长已知时，直接合成 206 回填，不发上游。
+        if let range, let cached = intervalCachedResponse(mapping: mapping, rangeString: range) {
+            stateLock.unlock()
+            return .serveCached(cached)
+        }
         // 1. 缓存命中（键 = token + Range：206 局部响应只服务同 Range 的请求）。
         let key = cacheKey(token: mapping.token, range: range)
         if let cached = cache[key] {
@@ -609,18 +688,34 @@ final class LoopbackProxyServer: NSObject {
         return .startFetch(context)
     }
 
+    /// 上游拉取入口（item 7②）：上游从裸 URLSession 换成
+    /// DiagnosticHTTPClient——分片/播单的上游拉取走 DoH 偏好 + 毒 IP 拒绝
+    /// + 传输兜底 + 熔断器，与模块验证同一条路（不再是验证走 DoH、播放走
+    /// 系统 DNS 的两条路）。Task 制：runUpstreamFetch 里 streamMode 用
+    /// stream() 逐块转发、缓冲模式用 data() 收齐再处理。
+    /// 取消：stop() 取消 context.fetchTask（Task 取消即断上游连接——
+    /// stream()/data() 的 withTaskCancellationHandler）。
     private func startUpstreamFetch(context: ProxyFetchContext) {
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runUpstreamFetch(context: context)
+        }
         stateLock.lock()
-        let session = self.session
+        context.fetchTask = task
         stateLock.unlock()
-        guard let session else {
-            // 会话没了（已 stop）：撤掉占位，主连接和已挂上的等候者都给 502。
-            stateLock.lock()
-            inFlightByKey.removeValue(forKey: cacheKey(token: context.mapping.token, range: context.requestRange))
-            let waiters = context.waiters
-            stateLock.unlock()
+    }
+
+    /// Task 制上游拉取：建请求（身份头 + Accept-Encoding: identity +
+    /// Range），按模式分流。占位在收尾时才撤（与旧 removeContext 同款时机：
+    /// 缓存/改写完成前不撤，不然窗口里后到的请求会再发一次上游、烧掉一次性 token）。
+    private func runUpstreamFetch(context: ProxyFetchContext) async {
+        defer { removeContext(context) }
+        stateLock.lock()
+        let isStopped = stopped
+        stateLock.unlock()
+        guard !isStopped else {
             sendSimpleResponse(connection: context.connection, queue: context.queue, status: 502, body: "Bad Gateway")
-            for waiter in waiters {
+            for waiter in snapshotWaiters(context) {
                 sendSimpleResponse(connection: waiter.connection, queue: waiter.queue, status: 502, body: "Bad Gateway")
             }
             return
@@ -633,24 +728,293 @@ final class LoopbackProxyServer: NSObject {
         //（MP4 用它；其余一律以代理的为准，不把 AppleCoreMedia 之类带去上游）。
         // P1-9：跨源上游（第三方 CDN 分片/密钥/变体）跳过凭据头——锚点是入口
         // URL（首个注册的上游），不是本次上游自身（自身恒同源，判了等于没判）。
-        let sameOrigin = NetConstants.isSameOrigin(snapshotOriginURL(), context.mapping.upstream)
-        for (key, value) in headers {
-            if !sameOrigin && NetConstants.isSensitiveHeader(key) { continue }
+        let sentHeaders = upstreamHeaders(for: context.mapping.upstream)
+        for (key, value) in sentHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        // P1-5：显式要原样字节（Accept-Encoding: identity）。不写的话
-        // URLSession 会自动发 gzip 并透明解压：上游 Content-Length 是压缩后
-        // 的长度，解压后实际字节更多，按压缩长度发会截断流。放 headers 循环
-        // 之后写死，模块自定义头里的 Accept-Encoding 也盖不掉它。
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let range = context.requestRange {
             request.setValue(range, forHTTPHeaderField: "Range")
         }
-        let task = session.dataTask(with: request)
+        if context.streamMode {
+            await runUpstreamStream(context: context, request: request, sentHeaders: sentHeaders)
+        } else {
+            await runUpstreamBuffered(context: context, request: request, sentHeaders: sentHeaders)
+        }
+    }
+
+    /// 上游请求头（身份头 + Accept-Encoding: identity）：跨源上游跳过凭据头
+    ///（P1-9，锚点是入口 URL）。request 上与 preservedHeaders 用同一张表，
+    /// 重定向时两边一致。Accept-Encoding 写死 identity——DoH 自研栈本来不发
+    /// gzip，但 data()/stream() 经 URLSession 分支时会发，写死防透明解压后
+    /// 字节数与 Content-Length 对不上、截断流。
+    private func upstreamHeaders(for upstream: URL) -> [String: String] {
+        let sameOrigin = NetConstants.isSameOrigin(snapshotOriginURL(), upstream)
+        var out: [String: String] = [:]
+        for (key, value) in headers {
+            if !sameOrigin && NetConstants.isSensitiveHeader(key) { continue }
+            out[key] = value
+        }
+        out["Accept-Encoding"] = "identity"
+        return out
+    }
+
+    /// 流式上游拉取（分片/MAP）：头一到就发（主连接 + 已挂上的等候者），
+    /// body 逐块转发 + tee 给等候者；小响应（≤8MB）同时攒起来进缓存。
+    /// 上游失败：头没到 → 主连接 + 等候者 502；头已发过 → 断连
+    ///（再塞响应进已开始的 chunked 流，AVPlayer 会报协议错）。
+    /// 超时 30 秒绝对预算（旧 idle-15s/总量-60s 的折中：首字节一到就发，
+    /// 体慢慢流；30 秒绝对慢过头的段本来就是一次卡顿，AVPlayer 会重试）。
+    private func runUpstreamStream(context: ProxyFetchContext, request: URLRequest, sentHeaders: [String: String]) async {
+        do {
+            let (http, stream) = try await DiagnosticHTTPClient.shared.stream(
+                for: request,
+                source: "proxy",
+                preservedHeaders: sentHeaders,
+                timeout: 30,
+                tier: .segment,
+                cookieScope: cookieScope
+            )
+            context.response = http
+            // item 5 B-tier：上游 403/401 时在代理层内刷新一次再重试——
+            // 头还没发，刷新后重试的响应才是 AVPlayer 看到的第一个头。
+            // .key 不走这里（密钥 403 的刷新在拦截器；双刷新会烧 token）。
+            // 403 体是小错误页：先排空（上限 256KB，超了就断——错误页不会
+            // 这么大）再刷新；排空失败也不影响重试（新拉取与旧流无关）。
+            // 刷新没刷成时 fall through——流已被（部分）排空，但 403 的头
+            // 照发、体空着发，AVPlayer 看到的仍是一次 403，与旧行为一致。
+            if (http.statusCode == 401 || http.statusCode == 403),
+               context.mapping.kind != .key,
+               !context.refreshUsed {
+                await drainErrorBody(stream)
+                if let fresh = await refreshUpstreamIfNeeded(for: context.mapping) {
+                    context.refreshUsed = true
+                    resetContextForRetry(context)
+                    await runUpstreamStream(context: context, request: requestForRetry(freshUpstream: fresh, sentHeaders: sentHeaders, range: context.requestRange), sentHeaders: sentHeaders)
+                    return
+                }
+            }
+            // 定长（206 / 有 Content-Length）走 Content-Length、不写 chunked（P1-1）。
+            let contentLength = streamContentLength(for: http)
+            context.streamContentLength = contentLength
+            let head = responseHead(status: http.statusCode, contentType: contentType(for: context.mapping, response: http), response: http, contentLength: contentLength)
+            // 注意：头一到就发，不做 2xx 检查——旧 delegate 版也是头一到就发
+            //（非 2xx 的头也发，AVPlayer 自己看状态码）；缓存时才只认 2xx。
+            let waiters = markHeadersSent(context, headedWaiters: true)
+            send(connection: context.connection, queue: context.queue, data: head, isComplete: false)
+            for waiter in waiters {
+                send(connection: waiter.connection, queue: waiter.queue, data: head, isComplete: false)
+            }
+            var failure: Error?
+            do {
+                for try await chunk in stream {
+                    if Task.isCancelled { throw CancellationError() }
+                    context.receivedBytes += chunk.count
+                    // 响应体前 16KB 嗅探前缀（WAF 挑战页判定用；流模式下 body 不全也够判）。
+                    if context.sniffPrefix.count < 16384 {
+                        context.sniffPrefix.append(contentsOf: chunk.prefix(16384 - context.sniffPrefix.count))
+                    }
+                    let chunked = context.streamContentLength == nil
+                    sendStreamData(connection: context.connection, queue: context.queue, data: chunk, chunked: chunked)
+                    for waiter in snapshotWaiters(context) {
+                        sendStreamData(connection: waiter.connection, queue: waiter.queue, data: chunk, chunked: chunked)
+                    }
+                    if context.cacheable {
+                        context.body.append(chunk)
+                        if context.body.count > Self.maxCacheableBytes {
+                            context.cacheable = false
+                            context.body = Data()
+                        }
+                    }
+                }
+            } catch {
+                failure = error
+            }
+            // 诊断事件（metrics nil——上游 DoH/URLSession 内部已记自己的事件）。
+            recordProxyDiagEvent(context: context, response: http, error: failure)
+            if let failure {
+                recordActual(mapping: context.mapping, status: nil, bytes: context.receivedBytes, servedFromCache: false)
+                // 头已发过 → 只能断连（不能再塞 502）。
+                closeConnection(context.connection)
+                serveWaiters(context: context, error: failure)
+                return
+            }
+            // 成功收尾：小响应进缓存（只 2xx，P1-2）；记账本；发终结。
+            if context.cacheable, (200...299).contains(http.statusCode) {
+                cacheResponse(token: context.mapping.token, range: context.requestRange, response: CachedResponse(
+                    status: http.statusCode,
+                    contentType: contentType(for: context.mapping, response: http),
+                    headers: forwardedHeaders(from: http),
+                    body: context.body
+                ))
+            }
+            recordActual(mapping: context.mapping, status: http.statusCode, bytes: context.receivedBytes, servedFromCache: false)
+            let waiters = snapshotWaiters(context)
+            let chunked = context.streamContentLength == nil
+            if chunked {
+                sendTerminalChunk(connection: context.connection, queue: context.queue)
+            } else {
+                sendClose(connection: context.connection, queue: context.queue)
+            }
+            for waiter in waiters {
+                recordActual(mapping: context.mapping, status: http.statusCode, bytes: context.receivedBytes, servedFromCache: false)
+                if chunked {
+                    sendTerminalChunk(connection: waiter.connection, queue: waiter.queue)
+                } else {
+                    sendClose(connection: waiter.connection, queue: waiter.queue)
+                }
+            }
+        } catch {
+            // 头还没到就失败（建连/解析/超时/取消）：主连接 + 等候者 502。
+            recordProxyDiagEvent(context: context, response: nil, error: error)
+            recordActual(mapping: context.mapping, status: nil, bytes: context.receivedBytes, servedFromCache: false)
+            sendSimpleResponse(connection: context.connection, queue: context.queue, status: 502, body: "Bad Gateway")
+            serveWaiters(context: context, error: error)
+        }
+    }
+
+    /// 缓冲上游拉取（播单/变体/密钥）：data() 收齐再处理。
+    /// 与旧 delegate 版同款：非 2xx 原样透传（主连接 + 等候者拿真状态）；
+    /// 2xx 播单改写后发（非播单体原样透传）、密钥原样发；进缓存（供重试原样服务）。
+    /// data() 的 .playlist 档是 4MB——旧“超 8MB 缓冲模式 502”的分支在本路
+    /// 已不可达（4MB 先到先拒），不再另设 8MB 检查。
+    /// 超时 12 秒绝对预算（与 loader 的 fetch 同款；播单/密钥就该快）。
+    private func runUpstreamBuffered(context: ProxyFetchContext, request: URLRequest, sentHeaders: [String: String]) async {
+        do {
+            let (data, response) = try await DiagnosticHTTPClient.shared.data(
+                for: request,
+                source: "proxy",
+                preservedHeaders: sentHeaders,
+                timeout: 12,
+                tier: .playlist,
+                cookieScope: cookieScope
+            )
+            guard let http = response as? HTTPURLResponse else {
+                recordProxyDiagEvent(context: context, response: nil, error: URLError(.badServerResponse))
+                recordActual(mapping: context.mapping, status: nil, bytes: data.count, servedFromCache: false)
+                sendSimpleResponse(connection: context.connection, queue: context.queue, status: 502, body: "Bad Gateway")
+                serveWaiters(context: context, error: URLError(.badServerResponse))
+                return
+            }
+            context.response = http
+            context.receivedBytes = data.count
+            context.body = data
+            context.sniffPrefix = Data(data.prefix(16384))
+            recordProxyDiagEvent(context: context, response: http, error: nil)
+            // item 5 B-tier：播单/变体上游 403/401 时在代理层内刷新一次再重试——
+            // 缓冲模式是收齐后一次发，头还没发，刷新后重试的响应才是
+            // AVPlayer 看到的第一个响应。.key 不走这里（密钥刷新在拦截器）。
+            if (http.statusCode == 401 || http.statusCode == 403),
+               context.mapping.kind != .key,
+               !context.refreshUsed,
+               let fresh = await refreshUpstreamIfNeeded(for: context.mapping) {
+                context.refreshUsed = true
+                resetContextForRetry(context)
+                await runUpstreamBuffered(context: context, request: requestForRetry(freshUpstream: fresh, sentHeaders: sentHeaders, range: context.requestRange), sentHeaders: sentHeaders)
+                return
+            }
+            // 上游非 2xx：不改写，原样把状态与 body 交给 AVPlayer 和等候者
+            //（账本记 rejectedUpstream）。旧逻辑主连接拿真 403、等候者却拿 502。
+            guard (200...299).contains(http.statusCode) else {
+                recordActual(mapping: context.mapping, status: http.statusCode, bytes: data.count, servedFromCache: false)
+                let non2xx = CachedResponse(
+                    status: http.statusCode,
+                    contentType: contentType(for: context.mapping, response: http),
+                    headers: forwardedHeaders(from: http),
+                    body: data
+                )
+                setHeadersSent(context)
+                sendFullResponse(
+                    connection: context.connection, queue: context.queue,
+                    status: non2xx.status,
+                    contentType: non2xx.contentType,
+                    headers: non2xx.headers,
+                    body: non2xx.body
+                )
+                serveWaiters(context: context, error: nil, response: non2xx)
+                return
+            }
+            // 2xx：播单/变体改写后发，密钥原样发；可缓存的进缓存（供重试原样服务）。
+            let outBody: Data
+            if context.mapping.kind == .playlist || context.mapping.kind == .variant {
+                let text = String(decoding: data, as: UTF8.self)
+                // 只对真播单改写：HTML/WAF 挑战页 / JSON 错误页混进来不能当播单改写、缓存。
+                guard text.contains("#EXTM3U") else {
+                    recordActual(mapping: context.mapping, status: http.statusCode, bytes: data.count, servedFromCache: false)
+                    let passthrough = CachedResponse(
+                        status: http.statusCode,
+                        contentType: contentType(for: context.mapping, response: http),
+                        headers: forwardedHeaders(from: http),
+                        body: data
+                    )
+                    setHeadersSent(context)
+                    sendFullResponse(
+                        connection: context.connection, queue: context.queue,
+                        status: passthrough.status,
+                        contentType: passthrough.contentType,
+                        headers: passthrough.headers,
+                        body: passthrough.body
+                    )
+                    serveWaiters(context: context, error: nil, response: passthrough)
+                    return
+                }
+                // 相对 URI 按最终重定向落点解析（http.url），不是注册时的 mapping.upstream。
+                let finalBase = http.url ?? context.mapping.upstream
+                // item 7④：首取的播单原文按原始 URL 存入共享缓存（重建时复用，
+                // 不重拉——一次性 token 铁律）；存的是原文，不是改写后的文本。
+                playlistCache?.store(text: text, finalURL: finalBase, for: context.mapping.upstream.absoluteString)
+                let rewritten = rewritePlaylist(text, baseURL: finalBase)
+                outBody = Data(rewritten.utf8)
+            } else {
+                outBody = data
+            }
+            cacheResponse(token: context.mapping.token, range: context.requestRange, response: CachedResponse(
+                status: http.statusCode,
+                contentType: contentType(for: context.mapping, response: http),
+                headers: forwardedHeaders(from: http),
+                body: outBody
+            ))
+            recordActual(mapping: context.mapping, status: http.statusCode, bytes: outBody.count, servedFromCache: false)
+            setHeadersSent(context)
+            sendFullResponse(
+                connection: context.connection, queue: context.queue,
+                status: http.statusCode,
+                contentType: contentType(for: context.mapping, response: http),
+                headers: forwardedHeaders(from: http),
+                body: outBody
+            )
+            serveWaiters(context: context, error: nil)
+        } catch {
+            recordProxyDiagEvent(context: context, response: nil, error: error)
+            recordActual(mapping: context.mapping, status: nil, bytes: context.receivedBytes, servedFromCache: false)
+            sendSimpleResponse(connection: context.connection, queue: context.queue, status: 502, body: "Bad Gateway")
+            serveWaiters(context: context, error: error)
+        }
+    }
+
+    /// 代理层上游拉取的诊断事件（Task 制版）：旧 delegate 版用 task 的
+    /// metrics + currentRequest；新路没有 URLSessionTask，metrics 记 nil
+    ///（上游 DoH/URLSession 内部已记自己的事件，含 DNS/TCP/TLS/TTFB），
+    /// 这里只记代理层的结果（状态/字节/错误）与 16KB 嗅探前缀。
+    private func recordProxyDiagEvent(context: ProxyFetchContext, response: HTTPURLResponse?, error: Error?) {
+        let event = NetworkDiagnostics.makeEvent(
+            source: "proxy",
+            request: URLRequest(url: response?.url ?? context.mapping.upstream),
+            response: response,
+            bodyData: context.sniffPrefix.isEmpty ? nil : context.sniffPrefix,
+            error: error,
+            metrics: nil,
+            fallbackDurationMs: 0,
+            networkClass: context.networkClassAtStart
+        )
+        NetworkDiagnostics.record(event)
+    }
+
+    /// Task 制拉取收尾时撤占位（与旧 removeContext(for:) 同款时机）。
+    /// 只撤 inFlightByKey——activeTasks 是 URLSession 的表，新路不用。
+    private func removeContext(_ context: ProxyFetchContext) {
         stateLock.lock()
-        activeTasks[task.taskIdentifier] = context
-        stateLock.unlock()
-        task.resume()
+        defer { stateLock.unlock() }
+        inFlightByKey.removeValue(forKey: cacheKey(token: context.mapping.token, range: context.requestRange))
     }
 
     private func context(for task: URLSessionTask) -> ProxyFetchContext? {
@@ -732,11 +1096,21 @@ final class LoopbackProxyServer: NSObject {
         // 不跟踪时它会被判成 .segment 走 streamMode：变体播单被原样流式
         // 转发、里面的内层 URI 不改写，AVPlayer 会直取上游、绕过代理。
         var nextLineIsVariant = false
+        // item 5 B-tier：分片序号对齐——#EXT-X-MEDIA-SEQUENCE 是首个分片的
+        // 序号（缺省 0），裸 URI 行按出现顺序编号；刷新时按序号找新播单里
+        // 的同一分片。变体播单行不记（kind 不是 .segment）。
+        var mediaSequenceBase = 0
+        var segmentOrdinal = 0
         for line in lines {
             if line.trimmingCharacters(in: .whitespaces).isEmpty {
                 // 纯空白行不重置 nextLineIsVariant（同 HLSResourceLoader）。
                 out.append(line)
                 continue
+            }
+            if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                let value = line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)
+                    .trimmingCharacters(in: .whitespaces)
+                if let seq = Int(value), seq >= 0 { mediaSequenceBase = seq }
             }
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 nextLineIsVariant = true
@@ -752,6 +1126,10 @@ final class LoopbackProxyServer: NSObject {
                 let kind: BookKind = (nextLineIsVariant || isPlaylistURL(absolute)) ? .variant : .segment
                 nextLineIsVariant = false
                 if let loopback = loopbackURL(for: absolute, kind: kind) {
+                    if kind == .segment {
+                        recordSegmentSequence(token: loopback.lastPathComponent, sequence: mediaSequenceBase + segmentOrdinal)
+                        segmentOrdinal += 1
+                    }
                     out.append(loopback.absoluteString)
                 } else {
                     out.append(line)
@@ -1099,9 +1477,455 @@ final class LoopbackProxyServer: NSObject {
             }
         }
     }
+
+    // MARK: - 代理层 403 刷新（item 5 B-tier）
+
+    /// 排空一段错误响应体（刷新前）：403 体是小错误页，正常几 KB 就结束；
+    /// 上限 256KB，超了断开（错误页不会这么大）。
+    /// 排空出错直接停（调用方按刷新失败/原 403 走）。
+    private func drainErrorBody(_ stream: AsyncThrowingStream<Data, Error>) async {
+        var drained = 0
+        do {
+            for try await chunk in stream {
+                drained += chunk.count
+                if drained > 256 * 1024 { break }
+            }
+        } catch {
+            // 排空失败：旧流已死，调用方按原 403 走（体空着发，头照发）。
+        }
+    }
+
+    /// 上游 403/401 时的代理层内刷新。
+    /// - 去重：同一 token 同一上游只刷一次（进行中的刷新 Task 共用；
+    ///   已刷过的旧上游不再刷——refreshedUpstreams 记旧上游 URL，
+    ///   只有映射的上游变了之后才允许再刷）。
+    /// - 成功：映射的上游换成新 URL（mappings + mappingsByUpstream 同步），
+    ///   旧 token 的缓存失效（播单 token：旧播单文本作废；分片 token：
+    ///   旧 403 没进缓存，清了也无害），主动刷新定时器按新上游重排。
+    /// - 返回新上游 URL（调用方用它重试一次）或 nil（没刷成，调用方按原 403 走）。
+    /// - 注意：刷新等待期间调用方的 fetch Task 取消不会中断这次等待
+    ///   （Task.value 不抛取消），最长等 handler 自己的 20 秒竞速；
+    ///   stop() 不 join fetch 任务，不死锁。
+    private func refreshUpstreamIfNeeded(for mapping: ProxyMapping) async -> URL? {
+        guard let handler = refreshHandler else { return nil }
+        let oldUpstream = mapping.upstream.absoluteString
+        stateLock.lock()
+        // 已刷过该上游 → 不再刷（每上游一次）。
+        if refreshedUpstreams.contains(oldUpstream) {
+            stateLock.unlock()
+            return nil
+        }
+        // 进行中的刷新 → 等它（并发 403 只刷一次）。
+        if let existing = refreshTasks[mapping.token] {
+            stateLock.unlock()
+            return await existing.value
+        }
+        let sequence = segmentMediaSequence[mapping.token]
+        let task = Task<URL?, Never> { [weak self] in
+            guard let self else { return nil }
+            return await handler(mapping.upstream, sequence)
+        }
+        refreshTasks[mapping.token] = task
+        stateLock.unlock()
+        let fresh = await task.value
+        stateLock.lock()
+        refreshTasks.removeValue(forKey: mapping.token)
+        guard let fresh else {
+            stateLock.unlock()
+            return nil
+        }
+        // 上游换新（映射 + 反向表同步；旧上游记已刷过）。
+        refreshedUpstreams.insert(oldUpstream)
+        mappings[mapping.token] = ProxyMapping(token: mapping.token, upstream: fresh, kind: mapping.kind)
+        mappingsByUpstream.removeValue(forKey: oldUpstream)
+        mappingsByUpstream[fresh.absoluteString] = mapping.token
+        stateLock.unlock()
+        invalidateCache(for: mapping.token)
+        stateLock.lock()
+        scheduleProactiveRefreshIfNeeded(token: mapping.token, upstream: fresh)
+        stateLock.unlock()
+        return fresh
+    }
+
+    /// 刷新重试用的新请求——与原请求同一套头/Range，只换上游 URL。
+    /// timeout 与原请求同款（15 秒，stream()/data() 再钳）。
+    private func requestForRetry(freshUpstream: URL, sentHeaders: [String: String], range: String?) -> URLRequest {
+        var request = URLRequest(url: freshUpstream)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        request.timeoutInterval = 15
+        for (key, value) in sentHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let range {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
+        return request
+    }
+
+    /// 重试前复位 context（头没发过，等候者还在；只清本次拉取攒的状态，
+    /// 不碰连接与等候者）。
+    private func resetContextForRetry(_ context: ProxyFetchContext) {
+        context.response = nil
+        context.receivedBytes = 0
+        context.body = Data()
+        context.sniffPrefix = Data()
+        context.cacheable = true
+        context.streamContentLength = nil
+    }
+
+    /// 清掉某 token 的全部缓存响应（刷新后旧播单/旧分片文本作废；
+    /// cacheKey 是 token 或 token|Range，逐键清并扣字节账）。
+    private func invalidateCache(for token: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let keys = cache.keys.filter { $0 == token || $0.hasPrefix(token + "|") }
+        for key in keys {
+            if let removed = cache.removeValue(forKey: key) {
+                cacheBytes -= removed.body.count
+            }
+            cacheOrder.removeAll { $0 == key }
+        }
+    }
+
+    /// 记分片序号（改写播单时调；stateLock 内写）。
+    private func recordSegmentSequence(token: String, sequence: Int) {
+        stateLock.lock()
+        segmentMediaSequence[token] = sequence
+        stateLock.unlock()
+    }
+
+    /// 上游 URL → 已注册的 token（预取用；未注册返回 nil）。
+    private func tokenForUpstream(_ upstream: URL) -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return mappingsByUpstream[upstream.absoluteString]
+    }
+
+    // MARK: - 主动刷新（item 5 B-tier：TTL 剩约 20% 时刷播单）
+
+    /// 按上游 URL 的过期参数（exp/expires/e/t，秒或毫秒）估 TTL，
+    /// TTL 在 (0, 24h] 时在 80% 处排一次主动刷新（播单/变体映射才排；
+    /// 分片跟着播单走，不单独排）。
+    /// 调用时须已持有 stateLock（loopbackURL 与刷新尾巴都满足）；
+    /// 旧定时器先取消再排新的。
+    private func scheduleProactiveRefreshIfNeeded(token: String, upstream: URL) {
+        proactiveRefreshTasks[token]?.cancel()
+        proactiveRefreshTasks.removeValue(forKey: token)
+        guard let mapping = mappings[token],
+              mapping.kind == .playlist || mapping.kind == .variant else { return }
+        guard let expiry = Self.upstreamExpiryDate(from: upstream) else { return }
+        let ttl = expiry.timeIntervalSinceNow
+        guard ttl > 0, ttl <= 24 * 60 * 60 else { return }
+        let delay = ttl * 0.8
+        let task = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self else { return }
+            if Task.isCancelled { return }
+            await self.proactiveRefreshPlaylist(token: token)
+        }
+        proactiveRefreshTasks[token] = task
+    }
+
+    /// 上游 URL 查询串里的过期时间（exp/expires/e/t）。
+    /// 秒（10 位）与毫秒（13 位）都认：值大于 4102444800（2100 年秒数）
+    /// 即按毫秒算。认不到返回 nil（不排主动刷新，等 403 再被动刷）。
+    private static func upstreamExpiryDate(from url: URL) -> Date? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems else { return nil }
+        for key in ["exp", "expires", "e", "t"] {
+            guard let raw = items.first(where: { $0.name == key })?.value,
+                  let value = Double(raw) else { continue }
+            let seconds = value > 4_102_444_800 ? value / 1000 : value
+            guard seconds > 0 else { continue }
+            return Date(timeIntervalSince1970: seconds)
+        }
+        return nil
+    }
+
+    /// 主动刷新播单——TTL 剩约 20% 时先把播单换成新的，让 AVPlayer 下一次
+    /// 取播单直接拿到新地址，不等 403。失败静默（handler nil / 铸不出 /
+    /// 拉不到新播单都直接返回，等 403 被动刷）。
+    /// 成功后：映射上游换新、旧播单缓存换成新改写文本（下一取直接命中）、
+    /// playlistCache 同步新文本（重建复用）、定时器按新 TTL 重排。
+    private func proactiveRefreshPlaylist(token: String) async {
+        guard let handler = refreshHandler else { return }
+        let mapping: ProxyMapping? = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return mappings[token]
+        }()
+        guard let mapping else { return }
+        let oldUpstream = mapping.upstream.absoluteString
+        guard let fresh = await handler(mapping.upstream, nil) else { return }
+        // 拉新播单（与 runUpstreamBuffered 同款传输与头）。
+        var request = URLRequest(url: fresh)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        request.timeoutInterval = 12
+        let sentHeaders = upstreamHeaders(for: fresh)
+        for (key, value) in sentHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let (data, response) = try? await DiagnosticHTTPClient.shared.data(
+            for: request, source: "proxy", preservedHeaders: sentHeaders,
+            timeout: 12, tier: .playlist, cookieScope: cookieScope
+        ), let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return }
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains("#EXTM3U") else { return }
+        let finalURL = http.url ?? fresh
+        let rewritten = rewritePlaylist(text, baseURL: finalURL)
+        // 换映射 + 换缓存 + 同步 playlistCache + 重排定时器。
+        stateLock.lock()
+        refreshedUpstreams.insert(oldUpstream)
+        mappings[token] = ProxyMapping(token: token, upstream: fresh, kind: mapping.kind)
+        mappingsByUpstream.removeValue(forKey: oldUpstream)
+        mappingsByUpstream[fresh.absoluteString] = token
+        stateLock.unlock()
+        playlistCache?.store(text: text, finalURL: finalURL, for: oldUpstream)
+        cacheResponse(token: token, range: nil, response: CachedResponse(
+            status: 200,
+            contentType: "application/vnd.apple.mpegurl",
+            headers: forwardedHeaders(from: http),
+            body: Data(rewritten.utf8)
+        ))
+        stateLock.lock()
+        scheduleProactiveRefreshIfNeeded(token: token, upstream: fresh)
+        stateLock.unlock()
+    }
+
+    /// 播单文本里按 media-sequence 取分片 URL（刷新对齐用，
+    /// ViewModel 的 proxyRefreshHandler 调）。
+    /// sequence 为 nil 时返回第一条分片；找不到返回 nil。
+    /// VOD 播单的 media-sequence + 行内序号即分片序号；直播播单序号会滑，
+    /// 对不上时返回 nil（调用方按失败走，不硬猜）。
+    static func segmentURL(forMediaSequence sequence: Int?, inPlaylist text: String, baseURL: URL) -> URL? {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var base = 0
+        var ordinal = 0
+        for line in normalized.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                let value = trimmed.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count).trimmingCharacters(in: .whitespaces)
+                if let seq = Int(value), seq >= 0 { base = seq }
+                continue
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let target = sequence ?? base
+            if base + ordinal == target {
+                if let absolute = URL(string: trimmed), absolute.scheme != nil {
+                    return absolute
+                }
+                return URL(string: trimmed, relativeTo: baseURL)?.absoluteURL ?? baseURL
+            }
+            ordinal += 1
+        }
+        return nil
+    }
+
+    // MARK: - 首帧预取（item 14）
+
+    /// 首帧预取（用户点进视频后、代理就绪时调一次，每视频一次，失败静默）。
+    /// 入口是 HLS 播单时：先拉播单、改写（注册分片 token）、再拉首个分片进
+    /// 缓存——AVPlayer 后面取播单/首分片都直接命中缓存，不再发上游。
+    /// 入口是 MP4 单文件时：走 moov/首关键帧区间预取（与 HLSResourceLoader
+    /// 同款），进区间缓存。
+    /// 调用方：ViewModel.startProxy 的就绪回调。只对本次播放的入口调一次；
+    /// 列表/下一条不预取。
+    func beginFirstFramePrefetch(for entryURL: URL) {
+        stateLock.lock()
+        guard !prefetchedEntryURLs.contains(entryURL.absoluteString) else {
+            stateLock.unlock()
+            return
+        }
+        prefetchedEntryURLs.insert(entryURL.absoluteString)
+        firstFramePrefetchTask?.cancel()
+        stateLock.unlock()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            if isPlaylistURL(entryURL) {
+                await self.prefetchHLSFirstSegment(entryURL: entryURL)
+            } else {
+                await self.prefetchMP4FirstFrame(entryURL: entryURL)
+            }
+        }
+        stateLock.lock()
+        firstFramePrefetchTask = task
+        stateLock.unlock()
+    }
+
+    /// HLS 首分片预取：拉播单 → 改写（注册分片 token）→ 播单与首分片进缓存。
+    /// 预取拉的这次就是唯一一次上游拉取（一次性 token 铁律）：
+    /// AVPlayer 取播单/首分片时 decideFetch 直接命中缓存，不再发上游。
+    /// 播单是 master（变体）时只缓存播单本身，不取“首分片”
+    ///（变体播单里没有分片，首个裸 URI 是变体播单，不是分片）。
+    private func prefetchHLSFirstSegment(entryURL: URL) async {
+        // 拉播单（与 runUpstreamBuffered 同款传输与头）。
+        var request = URLRequest(url: entryURL)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        request.timeoutInterval = 12
+        let sentHeaders = upstreamHeaders(for: entryURL)
+        for (key, value) in sentHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let (data, response) = try? await DiagnosticHTTPClient.shared.data(
+            for: request, source: "proxy", preservedHeaders: sentHeaders,
+            timeout: 12, tier: .playlist, cookieScope: cookieScope
+        ), let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return }
+        if Task.isCancelled { return }
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains("#EXTM3U") else { return }
+        let finalURL = http.url ?? entryURL
+        let rewritten = rewritePlaylist(text, baseURL: finalURL)
+        // 播单进缓存（AVPlayer 取播单时直接命中）。
+        guard let token = tokenForUpstream(entryURL) ?? tokenForUpstream(finalURL) else { return }
+        cacheResponse(token: token, range: nil, response: CachedResponse(
+            status: 200,
+            contentType: "application/vnd.apple.mpegurl",
+            headers: forwardedHeaders(from: http),
+            body: Data(rewritten.utf8)
+        ))
+        playlistCache?.store(text: text, finalURL: finalURL, for: entryURL.absoluteString)
+        // 只对媒体播单取首分片。
+        guard !text.contains("#EXT-X-STREAM-INF") else { return }
+        guard let firstSegment = Self.segmentURL(forMediaSequence: nil, inPlaylist: text, baseURL: finalURL),
+              let segToken = tokenForUpstream(firstSegment) else { return }
+        if Task.isCancelled { return }
+        var segRequest = URLRequest(url: firstSegment)
+        segRequest.httpMethod = "GET"
+        segRequest.assumesHTTP3Capable = false
+        segRequest.timeoutInterval = 15
+        let segHeaders = upstreamHeaders(for: firstSegment)
+        for (key, value) in segHeaders {
+            segRequest.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let (segData, segResponse) = try? await DiagnosticHTTPClient.shared.data(
+            for: segRequest, source: "proxy", preservedHeaders: segHeaders,
+            timeout: 15, tier: .segment, cookieScope: cookieScope
+        ), let segHTTP = segResponse as? HTTPURLResponse,
+              (200...299).contains(segHTTP.statusCode) else { return }
+        if Task.isCancelled { return }
+        let segContentType: String
+        switch firstSegment.pathExtension.lowercased() {
+        case "ts": segContentType = "video/mp2t"
+        case "m4s": segContentType = "video/iso.segment"
+        case "mp4": segContentType = "video/mp4"
+        default: segContentType = "application/octet-stream"
+        }
+        cacheResponse(token: segToken, range: nil, response: CachedResponse(
+            status: segHTTP.statusCode,
+            contentType: segContentType,
+            headers: forwardedHeaders(from: segHTTP),
+            body: segData
+        ))
+    }
+
+    /// MP4 首帧区间预取（与 HLSResourceLoader 同款流程，见那边的注释）：
+    /// 头 64KB → moov（超头时 Range 取完整 moov）→ 首关键帧，进区间缓存。
+    private func prefetchMP4FirstFrame(entryURL: URL) async {
+        guard let (headData, headResponse) = try? await fetchRangeUpstream(url: entryURL, range: 0..<65536),
+              let headHTTP = headResponse as? HTTPURLResponse,
+              (200...299).contains(headHTTP.statusCode) else { return }
+        if Task.isCancelled { return }
+        rangeCache.learnTotalLength(url: entryURL.absoluteString, response: headHTTP)
+        rangeCache.store(url: entryURL.absoluteString, range: 0..<headData.count, data: headData)
+        if headHTTP.statusCode == 200 { return }
+        guard let moovRange = MP4MoovParser.moovRange(in: headData) else { return }
+        var moovData: Data
+        if moovRange.upperBound <= headData.count {
+            moovData = headData.subdata(in: moovRange)
+        } else {
+            guard let (data, response) = try? await fetchRangeUpstream(url: entryURL, range: moovRange),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else { return }
+            if Task.isCancelled { return }
+            moovData = data
+            rangeCache.store(url: entryURL.absoluteString, range: moovRange, data: data)
+        }
+        guard let keyRange = MP4MoovParser.firstKeyframeRange(in: moovData) else { return }
+        guard let (keyData, keyResponse) = try? await fetchRangeUpstream(url: entryURL, range: keyRange),
+              let keyHTTP = keyResponse as? HTTPURLResponse,
+              (200...299).contains(keyHTTP.statusCode) else { return }
+        if Task.isCancelled { return }
+        rangeCache.store(url: entryURL.absoluteString, range: keyRange, data: keyData)
+    }
+
+    /// 代理侧 Range 取数（预取用；与 runUpstreamFetch 同款头）。
+    private func fetchRangeUpstream(url: URL, range: Range<Int>) async throws -> (Data, URLResponse) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        request.timeoutInterval = 15
+        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        let sentHeaders = upstreamHeaders(for: url)
+        for (key, value) in sentHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        return try await DiagnosticHTTPClient.shared.data(
+            for: request, source: "proxy", preservedHeaders: sentHeaders,
+            timeout: 15, tier: .segment, cookieScope: cookieScope
+        )
+    }
+
+    /// 区间缓存回填——本次 Range 被某已存区间完整盖住且总长已知时，
+    /// 合成一个 206 CachedResponse；否则 nil（走正常上游拉取）。
+    /// 形状与上游 206 进缓存时一致（Content-Range 在头里，body 是切片），
+    /// serveCached 原样发。
+    private func intervalCachedResponse(mapping: ProxyMapping, rangeString: String) -> CachedResponse? {
+        guard let total = rangeCache.totalLength(for: mapping.upstream.absoluteString),
+              let range = Self.parseRangeHeader(rangeString, totalLength: total),
+              range.upperBound <= total,
+              let slice = rangeCache.data(url: mapping.upstream.absoluteString, range: range) else { return nil }
+        let contentType: String
+        switch mapping.upstream.pathExtension.lowercased() {
+        case "ts": contentType = "video/mp2t"
+        case "m4s": contentType = "video/iso.segment"
+        case "mp4": contentType = "video/mp4"
+        default: contentType = "application/octet-stream"
+        }
+        return CachedResponse(
+            status: 206,
+            contentType: contentType,
+            headers: [
+                "Content-Range": "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(total)",
+                "Accept-Ranges": "bytes",
+            ],
+            body: slice
+        )
+    }
+
+    /// 解析 "bytes=a-b" / "bytes=a-"（区间缓存用）。
+    /// 开放式（a-）需 total 才有闭区间；后缀式（bytes=-N）与非法式返回 nil，
+    /// 调用方走正常上游拉取。
+    private static func parseRangeHeader(_ header: String, totalLength: Int?) -> Range<Int>? {
+        guard header.hasPrefix("bytes=") else { return nil }
+        let spec = header.dropFirst("bytes=".count)
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let start = Int(parts[0]), start >= 0 else { return nil }
+        if parts[1].isEmpty {
+            guard let total = totalLength, start < total else { return nil }
+            return start..<total
+        }
+        guard let end = Int(parts[1]), end >= start else { return nil }
+        return start..<(end + 1)
+    }
 }
 
 // MARK: - URLSessionDataDelegate（上游拉取，流式转发）
+// DEAD CODE（Batch 3，item 7②）：上游已改走 DiagnosticHTTPClient
+//（Task 制 runUpstreamFetch），本扩展不再被调用——URLSession 会话仍在
+// start() 里建着（空会话，无任务），只为本扩展编译通过；下次清理轮
+//（follow-up）把会话 + 本扩展 + activeTasks / context(for:) /
+// removeContext(for:) 一起删，不要只删一半。
+// 删之前注意：本扩展里的 redirect 头补逻辑（willPerformHTTPRedirection）
+// 已由 DiagnosticHTTPClient 的重定向路径接管（PerRequestDelegate /
+// redirectRequest，同款跨源凭据过滤）；serveWaiters / sendFullResponse /
+// streamContentLength / forwardedHeaders 仍被新路共用，别跟着删。
 
 extension LoopbackProxyServer: URLSessionDataDelegate, URLSessionTaskDelegate {
 

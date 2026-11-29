@@ -392,6 +392,17 @@ final class PlayerViewModel: ObservableObject {
     @Published var failureReason: String?
     /// 正在用页内 WebView 播的嵌入页地址（非 nil 时 DetailView 显示 WebView 播放器，不显示 AVPlayer）。
     @Published var webViewURL: URL?
+    /// 嵌页线自带的 referer（item 8：playEmbedLine 进入时记；只在 webViewURL 非空时有效，
+    /// webViewReferer 的计算属性里 gate 掉 webViewURL == nil 的情况，旧值漏不到下一条线）。
+    private var currentEmbedReferer: String?
+    /// 嵌页首次加载用的 Referer（item 8）：线路自带的 referer 优先，否则取当前帖页 currentItemLink；
+    /// webViewURL 为空时一律 nil。tubejav 5015048 的教训：嵌页页本身 403 是因为首次加载没带
+    /// Referer=帖页（沙箱已证带帖页 Referer 能拿到 200）；后续导航 WebKit 自己带，不用再写。
+    var webViewReferer: String? {
+        guard webViewURL != nil else { return nil }
+        if let r = currentEmbedReferer, !r.isEmpty { return r }
+        return currentItemLink
+    }
     /// 嵌入重试计数（run #20 F3）：retryEmbed() 每点一次 +1；
     /// WebViewPlayerView 监听它，重试时把探针整套状态清掉重开
     ///（看门狗的 failedReported/loadStartedAt/challengeReloaded 都归零，
@@ -410,8 +421,11 @@ final class PlayerViewModel: ObservableObject {
     private var triedEngineFallbacks: Set<String> = []
     /// 因过期/一次性 token 失败的 URL：不再自动重试同一条线（只认手动点播）。
     private var expiredTokenURLs: Set<String> = []
-    /// 密钥 403 重铸已试过的 URL（一次播放只重铸一次，不循环重铸）。
-    private var keyRecastAttemptedURLs: Set<String> = []
+    /// 重铸已试过的 URL（一次播放只重铸一次，不循环重铸）：
+    /// 密钥链与非密钥链共用这一个集合——一个 URL 在所有层加起来最多重铸一次，
+    /// 密钥层试过、播单/分片层就不再试，反之亦然（round #37 第 5 项 A 档）。
+    /// play(item:)/stop() 时清掉（新片/新一集重新算）。
+    private var recastAttemptedURLs: Set<String> = []
     /// 当前片/当前集的现铸入口（分集 epLink）：hlsjs 签名线播放时刻现铸、密钥 403 重铸都用它。
     /// play(item:host:) 没有 epLink，只有 playLine(_:recastLink:) 能给它。
     private var currentRecastLink: String?
@@ -426,6 +440,15 @@ final class PlayerViewModel: ObservableObject {
     var playGeneration = UUID()
     /// 当前片的帖页链接：nmcorp 签名 MP4 的 Referer 就用它（模块取播放器页时也是这个 Referer）。
     private var currentItemLink: String?
+
+    /// item 18 方案 A：当前线声明的正片起点（秒；MissAV 片头拼接用）。
+    /// 只有模块显式声明的线才有值；nil = 不跳过。CustomPlayerView.load()
+    /// 在新会话无续播点时用它当起播 seek 点；currentURL 在代理线二次
+    /// load 时仍是原始线地址，查得到同一条线。
+    var skipToSecondsForCurrentLine: Double? {
+        guard let urlString = currentURL?.absoluteString else { return nil }
+        return lines.first(where: { $0.url == urlString })?.skipToSeconds
+    }
     /// 正在跑的混合解流（一次只跑一路；换线/停播时取消，旧结果写不回来）。
     private var embedExtractor: EmbedStreamExtractor?
     private var embedTask: Task<Void, Never>?
@@ -443,6 +466,14 @@ final class PlayerViewModel: ObservableObject {
 
     /// 回环代理实例（currentEngine == .proxy 时持有；换线/停播时释放，见 releaseProxy）。
     private var proxyServer: LoopbackProxyServer?
+    /// item 7④棘轮：本次会话内判死直连、强制走代理的 host（只加不减；
+    /// play()/playLine()/stop() 不清——同一会话内换线也不再直连试错）。
+    /// 重建 loader 时当快照传进去（forcedProxyHosts）。
+    private var proxyForcedHosts: Set<String> = []
+    /// item 7④：播单原文缓存（本次播放共用；loader 与代理首取的播单原文
+    /// 按原始 URL 存入，重建时复用、不重拉）。play()/playLine()/stop()
+    /// 时清掉（新片的线是新现铸的地址、旧 token 已失效）。
+    private let playlistCache = PlaylistTextCache()
     /// 回环播放地址（.proxy 时为 127.0.0.1 入口 URL，否则 nil）。
     @Published var proxyURL: URL?
     /// 播放用的实际地址：代理时为回环 URL，否则为线路原地址。
@@ -498,7 +529,16 @@ final class PlayerViewModel: ObservableObject {
             status = .failed(failureReason!)
             return
         }
-        let server = LoopbackProxyServer(headers: interceptedHeaders(for: line))
+        let server = LoopbackProxyServer(
+            headers: interceptedHeaders(for: line),
+            cookieScope: currentModuleId.isEmpty ? nil : currentModuleId,
+            playlistCache: playlistCache,
+            // item 5 B-tier：代理层 403 刷新回调（本类的 proxyRefreshHandler）。
+            refreshHandler: { [weak self] url, sequence in
+                guard let self else { return nil }
+                return await self.proxyRefreshHandler(staleURL: url, mediaSequence: sequence)
+            }
+        )
         proxyServer = server
         server.setRestartHandler { [weak self] in
             Task { @MainActor [weak self] in
@@ -515,6 +555,10 @@ final class PlayerViewModel: ObservableObject {
                     self.proxyURL = server.entryURL(for: originalURL)
                     if self.proxyURL == nil {
                         self.markFailed("回环代理启动失败")
+                    } else {
+                        // item 14：代理就绪后首帧预取一次（播单/首分片或 MP4
+                        // moov/首关键帧进缓存；失败静默，不阻塞起播）。
+                        server.beginFirstFramePrefetch(for: originalURL)
                     }
                 } else {
                     PlaybackCapabilities.loopbackProxyBindFailed = true
@@ -854,8 +898,28 @@ final class PlayerViewModel: ObservableObject {
 
     /// 给一条拦截线路建 HLSResourceLoader：头用 interceptedHeaders，Cookie 单独传；
     /// 密钥 403 重铸回调挂到 handleKeyAuthFailure。
+    /// item 7③：按 host 分流只对验证 scope 开（pornjav 明文 HLS、
+    /// thaiporntv AES-128 先验；其余 scope 走旧路，不做全站切换）。
+    /// needsProxyHeaders：这条线要不要凭据头；hasOneTimeToken：播单 URL
+    /// 是不是一次性签名；forcedProxyHosts：本次会话棘轮快照。
     private func makeResourceLoader(for line: PlayLine) -> HLSResourceLoader {
-        let loader = HLSResourceLoader(headers: interceptedHeaders(for: line), cookie: line.cookie)
+        let scope = currentModuleId
+        let splitEnabled = (scope == "user.pornjav" || scope == "user.thaiporntv")
+        let loader = HLSResourceLoader(
+            headers: interceptedHeaders(for: line),
+            cookie: line.cookie,
+            splitEnabled: splitEnabled,
+            needsProxyHeaders: PlaybackEngine.needsIntercept(line),
+            hasOneTimeToken: PlaybackEngine.isSignedURL(line.url),
+            forcedProxyHosts: proxyForcedHosts,
+            cookieScope: scope.isEmpty ? nil : scope,
+            playlistCache: playlistCache,
+            // item 5 B-tier：分片代理的 403 刷新回调（与主代理同一 handler）。
+            refreshHandler: { [weak self] url, sequence in
+                guard let self else { return nil }
+                return await self.proxyRefreshHandler(staleURL: url, mediaSequence: sequence)
+            }
+        )
         // PlaybackEngine 本身是 @MainActor，handleKeyAuthFailure() 也是
         // MainActor 隔离：直接 await 就会跳回主线程，不需要 MainActor.run
         // 包一层（且本工具链的 MainActor.run 只有同步 body 的重载，
@@ -872,8 +936,8 @@ final class PlayerViewModel: ObservableObject {
     private func handleKeyAuthFailure() async -> Bool {
         guard let link = currentRecastLink, let host = currentHost else { return false }
         guard let current = currentURL?.absoluteString,
-              !keyRecastAttemptedURLs.contains(current) else { return false }
-        keyRecastAttemptedURLs.insert(current)
+              !recastAttemptedURLs.contains(current) else { return false }
+        recastAttemptedURLs.insert(current)
         let generation = playGeneration
         guard let recast = try? await host.loadResource(link: link, title: currentRecastTitle ?? ""),
               let first = recast.first else { return false }
@@ -889,6 +953,102 @@ final class PlayerViewModel: ObservableObject {
         ledgerRecastAtPlay = true
         routeLine(first)
         return true
+    }
+
+    /// item 5 B-tier：代理层 403 刷新回调——上游 URL 旧了，重新现铸一次，
+    /// 返回与请求分片同一 media-sequence 的新上游 URL（播单映射时
+    /// mediaSequence 为 nil，返回新播单 URL）。20 秒竞速（与 A 档重铸同款）；
+    /// 代际变了（已切线/停播）或铸不出时返回 nil，代理层按原 403 走，
+    /// AVPlayer 403 后 markFailed 的 A 档重铸再试一次（两层各一次，不循环）。
+    /// 播单拉取带新线的头（Referer 等）与模块 Cookie scope，与拦截器同款。
+    func proxyRefreshHandler(staleURL: URL, mediaSequence: Int?) async -> URL? {
+        guard let link = currentRecastLink, let host = currentHost else { return nil }
+        guard let current = currentURL?.absoluteString, !current.isEmpty else { return nil }
+        let generation = playGeneration
+        let title = currentRecastTitle ?? ""
+        let recast = await withTaskGroup(of: [PlayLine].self) { group in
+            group.addTask { (try? await host.loadResource(link: link, title: title)) ?? [] }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                return [PlayLine]()
+            }
+            let first = await group.next() ?? []
+            group.cancelAll()
+            return first
+        }
+        guard playGeneration == generation,
+              currentURL?.absoluteString == current else { return nil }
+        guard let first = recast.first, !first.url.isEmpty,
+              let freshLineURL = URL(string: first.url) else { return nil }
+        // 播单映射：新线本身就是新播单 URL。
+        guard let sequence = mediaSequence else { return freshLineURL }
+        // 分片映射：拉新播单文本，按 media-sequence 对齐取分片。
+        var request = URLRequest(url: freshLineURL)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        request.timeoutInterval = 12
+        let sentHeaders = interceptedHeaders(for: first)
+        for (key, value) in sentHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let (data, response) = try? await DiagnosticHTTPClient.shared.data(
+            for: request, source: "proxy-refresh",
+            preservedHeaders: sentHeaders, timeout: 12, tier: .playlist,
+            cookieScope: currentModuleId.isEmpty ? nil : currentModuleId
+        ), let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains("#EXTM3U") else { return nil }
+        return LoopbackProxyServer.segmentURL(forMediaSequence: sequence, inPlaylist: text, baseURL: http.url ?? freshLineURL)
+    }
+
+    /// 播中非密钥 403/401 重铸（round #37 第 5 项 A 档）：播单/分片层在播放中途
+    /// 403 时，用当前集的 epLink（currentRecastLink，缺失时退回当前帖页
+    /// currentItemLink）重新现铸一次，铸出新线就切过去并靠 load() 的 resumeAt
+    /// 续播到失败前位置（CustomPlayerController.load 会把 .failed item 的冻结
+    /// 位置当续播点，handleItemStatus 再夹进 seekableTimeRanges 才 seek）。
+    /// 铸不出/超时/用户已切线时，把失败 URL 从 failedURLs 摘掉、重调 markFailed
+    /// 走正常切线梯子（once 集合已记下该 URL，重调时重铸分支会跳过，不循环）。
+    /// 只认可重铸的 token：有 link 可重调 loadResource 才重铸（模块每次现铸新
+    /// 地址，即“现取现铸”）；没 link 的单发 URL 没法重铸，直接走梯子。
+    /// 一次性 token 的线不会走到这里——那类线在 keyFetch 层失败时已由 markFailed
+    /// 的过期分支记进 expiredTokenURLs 并切线，且本函数调用前也先查 expiredTokenURLs。
+    private func attemptNonKeyRecast(
+        failedURL: String, link: String, host: WidgetHost,
+        generation: UUID, reason: String,
+        stage: PlaybackFailureStage?, statusCode: Int?
+    ) async {
+        let title = currentRecastTitle ?? ""
+        // 重铸独立 deadline（约 20s，与备线同一套竞速写法）：JS 承诺窗口约 30s
+        // 才截断，超时按空线走，复用下面的失败收尾。
+        let recast = await withTaskGroup(of: [PlayLine].self) { group in
+            group.addTask { (try? await host.loadResource(link: link, title: title)) ?? [] }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                return [PlayLine]()
+            }
+            let first = await group.next() ?? []
+            group.cancelAll()
+            return first
+        }
+        // 恢复后校验（与 handleKeyAuthFailure 同款）：重铸等待期间用户可能已切线/
+        // 停播/切集，generation 变了或 currentURL 不再是触发重铸的那条线时不接手。
+        guard playGeneration == generation,
+              currentURL?.absoluteString == failedURL else { return }
+        guard let first = recast.first, !first.url.isEmpty else {
+            // 铸不出/超时/空线：摘掉失败标记，重调 markFailed 走正常切线梯子。
+            // 失败 URL 仍在 recastAttemptedURLs 里，重调时重铸分支跳过，不循环。
+            failedURLs.remove(failedURL)
+            markFailed(reason, stage: stage, httpStatusCode: statusCode)
+            return
+        }
+        if !lines.contains(where: { $0.url == first.url }) {
+            lines.insert(first, at: 0)
+        }
+        failedURLs.remove(first.url)
+        // 账本：这条线是播放时刻现铸的（播中非密钥 403 后的重铸），stage 至少到 mint。
+        ledgerRecastAtPlay = true
+        routeLine(first)
     }
 
     /// 换当前线路：URL + 该线路要带的请求头一起换，状态回 .loading。
@@ -1029,6 +1189,7 @@ final class PlayerViewModel: ObservableObject {
         embedExtractor?.cancel()
         embedExtractor = nil
         webViewURL = nil
+        currentEmbedReferer = line.referer
         currentURL = nil
         currentHeaders = nil
         // .nativeIntercepted → .webView 兜底后，整段嵌页播放期不再强持旧拦截器。
@@ -1128,7 +1289,11 @@ final class PlayerViewModel: ObservableObject {
         engineOverrides = [:]
         triedEngineFallbacks = []
         expiredTokenURLs = []
-        keyRecastAttemptedURLs = []
+        recastAttemptedURLs = []
+        // item 7④：播单原文缓存随新片清掉（新片的线是新现铸的地址、旧 token
+        // 已失效）；proxyForcedHosts 不清——棘轮是会话级的，同一会话内
+        // 判死过的 host 换片也不再直连试错。
+        playlistCache.clear()
         currentRecastLink = nil
         currentRecastTitle = nil
         currentHost = host
@@ -1321,6 +1486,8 @@ final class PlayerViewModel: ObservableObject {
         isResolvingEmbed = false
         resourceLoader = nil
         releaseProxy()
+        // item 7④：切集是新片，播单原文缓存清掉（同 play()）。
+        playlistCache.clear()
         if let recastLink {
             currentRecastLink = recastLink
             currentRecastTitle = line.name
@@ -1463,6 +1630,37 @@ final class PlayerViewModel: ObservableObject {
                 reportTerminalFailure(terminalReason)
                 return
             }
+            // round #37 第 5 项 A 档：播中非密钥 403/401 重铸一次再续播。
+            // 密钥层（.keyFetch）不走这里——密钥 403 已由上面的过期分支与拦截器的
+            // handleKeyAuthFailure 处理过；播单/分片层（.playlistFetch/.segmentFetch/
+            // stage 为 nil 的直连分片 403）才重铸。必须同时满足：
+            // ① 状态码 403/401；② 正在播（status == .playing，起播阶段的 403
+            // 说明线本身就没起来，走正常梯子）；③ 有 link 可重调 loadResource
+            //（epLink 优先，缺失退回当前帖页——没 link 的单发 URL 没法重铸）；
+            // ④ 该 URL 本次播放还没重铸过（密钥链与非密钥链共用 recastAttemptedURLs，
+            // 全层加起来最多一次）；⑤ 不在 expiredTokenURLs 里（一次性 token 的线
+            // 绝不重铸）。重铸期间先把 URL 记进 failedURLs（重复失败回调被顶部的
+            // guard 吞掉，不会误杀新线），状态回 .loading，梯子暂缓；重铸失败时
+            // attemptNonKeyRecast 会把 URL 从 failedURLs 摘掉、重调 markFailed 走梯子。
+            if (failureStatusCode == 403 || failureStatusCode == 401),
+               failureStage != .keyFetch,
+               status == .playing,
+               let link = currentRecastLink ?? currentItemLink,
+               let host = currentHost,
+               !recastAttemptedURLs.contains(current),
+               !expiredTokenURLs.contains(current) {
+                recastAttemptedURLs.insert(current)
+                failedURLs.insert(current)
+                status = .loading
+                failureReason = nil
+                let generation = playGeneration
+                Task { await attemptNonKeyRecast(
+                    failedURL: current, link: link, host: host,
+                    generation: generation, reason: reason,
+                    stage: failureStage, statusCode: failureStatusCode
+                ) }
+                return
+            }
             if hintIsHLSJS {
                 // hls.js 失败 → Native HLS 兼容实现（拦截器），只试一次。
                 if currentEngine == .hlsjs, !hasTriedFallback(url: current, engine: .nativeIntercepted) {
@@ -1520,6 +1718,13 @@ final class PlayerViewModel: ObservableObject {
                (failureStage == .segmentFetch || lastBypassSignal) {
                 markFallbackTried(url: current, engine: .proxy)
                 engineOverrides[current] = .proxy
+                // item 7④棘轮：直连 host 在播中被看门狗判死（segmentFetch），
+                // 本次会话内强制走代理——重建的 loader 按这张表把该 host 的段
+                // 改回环，不再直连试错。host 取看门狗给的失败 URL（多半是卡住
+                // 的分片），没有就取线路 URL 的 host。只加不减，会话内不清。
+                if let host = (failedURL ?? URL(string: current))?.host?.lowercased() {
+                    proxyForcedHosts.insert(host)
+                }
                 if let line = currentLine {
                     routeLine(line)
                     return
@@ -1689,7 +1894,9 @@ final class PlayerViewModel: ObservableObject {
         engineOverrides = [:]
         triedEngineFallbacks = []
         expiredTokenURLs = []
-        keyRecastAttemptedURLs = []
+        recastAttemptedURLs = []
+        // item 7④：停播清播单原文缓存（同 play()）；proxyForcedHosts 不清。
+        playlistCache.clear()
         currentItemLink = nil
         status = .idle
         failureReason = nil

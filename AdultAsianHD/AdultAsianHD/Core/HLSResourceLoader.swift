@@ -79,6 +79,43 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     private let allHeaders: [String: String]
 
+    /// item 7③：按 host 分流的开关与快照（建 loader 时一次定型，播中不改）。
+    /// splitEnabled：只对验证 scope（pornjav / thaiporntv）开；其余 scope
+    /// 走旧路（分片绝对 https 直连），不做全站切换。
+    /// needsProxyHeaders：这条线要不要凭据头（Referer/UA/Cookie 任一非空）；
+    /// hasOneTimeToken：播单 URL 是一次性 token（签了名、现取现铸）。
+    /// forcedProxyHosts：本次会话已判死直连、强制走代理的 host（ViewModel
+    /// 的 proxyForcedHosts 快照；只加不减——棘轮只降不升）。
+    private let splitEnabled: Bool
+    private let needsProxyHeaders: Bool
+    private let hasOneTimeToken: Bool
+    private let forcedProxyHosts: Set<String>
+    private let cookieScope: String?
+    private let playlistCache: PlaylistTextCache?
+    /// 按 host 的分流判决（建 item 时一次算完，播中只读不写）：
+    /// host 小写 → 该 host 的分片走代理（true）还是直连（false）。
+    /// 只在 splitEnabled 时算；append-only，播单里每出现一个新 host
+    /// 就补一条（变体播单后到也一样）。
+    private var hostSplitDecisions: [String: Bool] = [:]
+    /// 分片代理服务器（splitEnabled 且任一 host 判代理时才建；loader 拥有，
+    /// deinit 时停——不碰 releaseProxy 的调用点）。key 是上游 URL，
+    /// 同一上游只铸一个 token（一次性 token 铁律：同 token 多次复用）。
+    private var segmentProxy: LoopbackProxyServer?
+    private var segmentProxyReady = false
+    /// item 5 B-tier：代理层 403 刷新回调（ViewModel 的 proxyRefreshHandler）。
+    /// loader 只把它透传给自己建的分片代理（ensureSegmentProxyIfNeeded）。
+    private let refreshHandler: ((URL, Int?) async -> URL?)?
+    /// item 14：首帧区间缓存（MP4 单文件经拦截器时，预取的 moov/首关键帧
+    /// 区间存在这里；handle() 里完整覆盖 + 已知总长的 Range 直接回填）。
+    private let rangeCache = RangeIntervalCache()
+    /// 已预取过的入口 MP4 上游 URL（每视频一次；去重键是原始 URL 字符串）。
+    private var prefetchedMP4URLs: Set<String> = []
+    /// 首帧预取任务（deinit 时取消；同一 loader 一次只跑一个预取）。
+    private var prefetchTask: Task<Void, Never>?
+    /// 入口 URL（第一次 handle 的 URL）：只有入口本身是 MP4 单文件时才预取，
+    /// 分片/密钥进来不预取（分片正常不走 delegate，来了也是兜底）。
+    private var entryURL: URL?
+
     private let stateLock = NSLock()
     private var keyCache: [String: Data] = [:]
     private var knownKeyURLs: Set<String> = []
@@ -191,7 +228,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     /// headers：已合并好的子请求头（iPhone UA + Referer + 模块自定义头 + Cookie）。
-    init(headers: [String: String], cookie: String?) {
+    /// split/cookieScope/playlistCache 都有默认值——旧调用点（不传）行为不变。
+    init(headers: [String: String], cookie: String?, splitEnabled: Bool = false, needsProxyHeaders: Bool = false, hasOneTimeToken: Bool = false, forcedProxyHosts: Set<String> = [], cookieScope: String? = nil, playlistCache: PlaylistTextCache? = nil, refreshHandler: ((URL, Int?) async -> URL?)? = nil) {
         var overrides = headers
         if let cookie, !cookie.isEmpty {
             overrides["Cookie"] = cookie
@@ -201,6 +239,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             overrides: overrides
         )
         self.allHeaders = merged
+        self.splitEnabled = splitEnabled
+        self.needsProxyHeaders = needsProxyHeaders
+        self.hasOneTimeToken = hasOneTimeToken
+        self.forcedProxyHosts = forcedProxyHosts
+        self.cookieScope = cookieScope
+        self.playlistCache = playlistCache
+        self.refreshHandler = refreshHandler
         super.init()
     }
 
@@ -209,8 +254,14 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         // 释放时只取消还在途的 loadingRequest 任务。
         stateLock.lock()
         let pending = Array(tasks.values)
+        let proxy = segmentProxy
+        let prefetch = prefetchTask
         stateLock.unlock()
         for task in pending { task.cancel() }
+        // item 14：首帧预取任务随 loader 一起停。
+        prefetch?.cancel()
+        // item 7③：loader 拥有的分片代理服务器随 loader 一起停。
+        proxy?.stop()
     }
 
     // MARK: - AVAssetResourceLoaderDelegate
@@ -250,8 +301,35 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             return
         }
         let range = requestedRange(from: loadingRequest.dataRequest)
+        // item 14：记入口 URL（只记第一次 handle 的 URL）——只有入口本身是
+        // MP4 单文件时才预取（分片/密钥进来不预取；分片正常不走 delegate，
+        // 来了也是兜底）。
+        let isEntryMedia = isEntryMediaURL(originalURL)
+        if !isKey, !isPlaylistURL, isEntryMedia {
+            kickFirstFramePrefetchIfNeeded(for: originalURL)
+        }
+        // item 14：区间缓存命中——预取到的 moov/首关键帧区间完整覆盖本次
+        // Range 且总长已知时直接回填，不发上游请求。
+        if !isKey, !isPlaylistURL, let range,
+           let cached = cachedRangeResponse(for: originalURL, range: range) {
+            finish(loadingRequest, data: cached.data, contentType: contentType(for: originalURL), byteRangeAccessSupported: true, totalLength: cached.totalLength)
+            return
+        }
         do {
-            let (data, response) = try await fetch(url: originalURL, range: range)
+            // item 7④铁律：播单只拉一次——重建时复用缓存的原始文本（同一
+            // originalURL），不重拉（一次性 token 拉两次就废）。缓存命中时
+            // 用合成 200 响应走同一条处理链（预检也照记）；Range 请求不走
+            // 缓存（播单正常是整取，Range 是旧行为兜底）。
+            let (data, response): (Data, URLResponse)
+            if isPlaylistURL, range == nil,
+               let cached = playlistCache?.text(for: originalURL.absoluteString),
+               let synthetic = HTTPURLResponse(url: cached.finalURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil) {
+                data = Data(cached.text.utf8)
+                response = synthetic
+            } else {
+                let fetchTier: ResponseSizeTier = isPlaylistURL ? .playlist : (isKey ? .playlist : .segment)
+                (data, response) = try await fetch(url: originalURL, range: range, tier: fetchTier)
+            }
             guard let http = response as? HTTPURLResponse else {
                 recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil)
                 loadingRequest.finishLoading(with: Self.httpError(status: -1))
@@ -281,13 +359,20 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 recordPreflight(statusCode: http.statusCode, isM3U8: isPlaylist(data: data, url: originalURL, response: http))
             }
             // 播单：改写 key URI（改 scheme，走拦截器）与分片 URI（改绝对 https，
-            // AVPlayer 直接拉），交给 AVPlayer。
+            // AVPlayer 直接拉；split 开时按 host 分流，判代理的段改回环 URL），交给 AVPlayer。
             // 相对 URI 按最终重定向落点解析（http.url），不是原始 originalURL——
             // 重定向后的播单若按旧基址解析，相对 URI 会指向错误的 host/路径，100% 404。
             if isPlaylist(data: data, url: originalURL, response: http) {
                 let text = String(decoding: data, as: UTF8.self)
                 let finalURL = http.url ?? originalURL
                 setPlaylistURL(finalURL)
+                // item 7③④：建 item 时一次算完按 host 分流（变体播单也一样——
+                // 每次 rewrite 前都算，表是 append-only）；任一 host 判代理
+                // 时建分片代理服务器；原始播单文本进缓存（重建时复用，不重拉——
+                // 一次性 token 铁律）。
+                await computeHostSplitDecisions(for: text, baseURL: finalURL)
+                await ensureSegmentProxyIfNeeded()
+                playlistCache?.store(text: text, finalURL: finalURL, for: originalURL.absoluteString)
                 let rewritten = rewritePlaylist(text, baseURL: finalURL)
                 let out = Data(rewritten.utf8)
                 finish(loadingRequest, data: out, contentType: nil, byteRangeAccessSupported: false, totalLength: out.count)
@@ -345,7 +430,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         return RequestedRange(offset: offset, length: length)
     }
 
-    private func fetch(url: URL, range: RequestedRange?) async throws -> (Data, URLResponse) {
+    private func fetch(url: URL, range: RequestedRange?, tier: ResponseSizeTier = .playlist) async throws -> (Data, URLResponse) {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
@@ -380,7 +465,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             for: request,
             source: "hlsloader",
             preservedHeaders: sentHeaders,
-            timeout: 12
+            timeout: 12,
+            tier: tier,
+            cookieScope: cookieScope
         )
         // 记实际账本：每一次代发请求都记（成功/非 2xx 都记；抛错的由 handle 的 catch 记 nil）。
         appendRequestBook(url: url, statusCode: (result.1 as? HTTPURLResponse)?.statusCode)
@@ -404,6 +491,94 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
               (200...299).contains(keyHTTP.statusCode) else { return nil }
         cacheKey(keyURL, data: keyData)
         return keyData
+    }
+
+    // MARK: - 首帧预取（item 14：MP4 单文件经拦截器时）
+
+    /// 记入口 URL（只记第一次 handle 的 URL），返回本次是不是入口 URL。
+    private func isEntryMediaURL(_ url: URL) -> Bool {
+        stateLock.lock()
+        if entryURL == nil { entryURL = url }
+        let isEntry = entryURL == url
+        stateLock.unlock()
+        return isEntry
+    }
+
+    /// 区间缓存回填——本次 Range 被某已存区间完整盖住且总长已知时，
+    /// 返回（切片，总长）；否则 nil（走正常上游拉取）。
+    /// 开放式 Range（length nil = 拉到文件尾）按 offset..<totalLength 解析；
+    /// 超出文件尾的 Range 不回填（交给上游回 416）。
+    private func cachedRangeResponse(for url: URL, range: RequestedRange) -> (data: Data, totalLength: Int)? {
+        guard let total = rangeCache.totalLength(for: url.absoluteString) else { return nil }
+        let end: Int
+        if let length = range.length {
+            let (sum, overflow) = range.offset.addingReportingOverflow(length)
+            guard !overflow else { return nil }
+            end = sum
+        } else {
+            end = total
+        }
+        guard range.offset >= 0, end <= total, end > range.offset else { return nil }
+        guard let slice = rangeCache.data(url: url.absoluteString, range: range.offset..<end) else { return nil }
+        return (slice, total)
+    }
+
+    /// 入口 MP4 首帧预取（每视频一次，失败静默，不阻塞起播）。
+    /// ① Range 取头 64KB；② 头里找 moov（moov 超出头时 Range 取完整 moov）；
+    /// ③ moov 里算首关键帧样本的文件范围，Range 取它。取到的区间进
+    /// rangeCache，总长从 Content-Range / Content-Length 学到。
+    /// 预取只在用户点进视频后、第一次 handle 入口 MP4 时踢一次；
+    /// 列表/下一条不预取。预取请求走 loader 的 fetch()（与播放同一条
+    /// 传输、同一套头/Cookie），不新开传输；预取请求也会进 requestBook
+    ///（实际账本——诊断用，不影响播放）。
+    private func kickFirstFramePrefetchIfNeeded(for url: URL) {
+        stateLock.lock()
+        guard !prefetchedMP4URLs.contains(url.absoluteString) else {
+            stateLock.unlock()
+            return
+        }
+        prefetchedMP4URLs.insert(url.absoluteString)
+        prefetchTask?.cancel()
+        stateLock.unlock()
+        let task = Task { [weak self] in
+            await self?.prefetchFirstFrame(for: url)
+        }
+        stateLock.lock()
+        prefetchTask = task
+        stateLock.unlock()
+    }
+
+    private func prefetchFirstFrame(for url: URL) async {
+        // ① 头 64KB。
+        guard let (headData, headResponse) = try? await fetch(url: url, range: RequestedRange(offset: 0, length: 65536), tier: .segment),
+              let headHTTP = headResponse as? HTTPURLResponse,
+              (200...299).contains(headHTTP.statusCode) else { return }
+        if Task.isCancelled { return }
+        rangeCache.learnTotalLength(url: url.absoluteString, response: headHTTP)
+        // 200（服务器无视 Range、全量回）时头就是全文件：直接存，不再解析。
+        // （tier .segment 64MB 上限：超大文件走不到这里，静默失败。）
+        rangeCache.store(url: url.absoluteString, range: 0..<headData.count, data: headData)
+        if headHTTP.statusCode == 200 { return }
+        // ② moov。
+        guard let moovRange = MP4MoovParser.moovRange(in: headData) else { return }
+        var moovData: Data
+        if moovRange.upperBound <= headData.count {
+            moovData = headData.subdata(in: moovRange)
+        } else {
+            guard let (data, response) = try? await fetch(url: url, range: RequestedRange(offset: moovRange.lowerBound, length: moovRange.count), tier: .segment),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else { return }
+            if Task.isCancelled { return }
+            moovData = data
+            rangeCache.store(url: url.absoluteString, range: moovRange, data: data)
+        }
+        // ③ 首关键帧。
+        guard let keyRange = MP4MoovParser.firstKeyframeRange(in: moovData) else { return }
+        guard let (keyData, keyResponse) = try? await fetch(url: url, range: RequestedRange(offset: keyRange.lowerBound, length: keyRange.count), tier: .segment),
+              let keyHTTP = keyResponse as? HTTPURLResponse,
+              (200...299).contains(keyHTTP.statusCode) else { return }
+        if Task.isCancelled { return }
+        rangeCache.store(url: url.absoluteString, range: keyRange, data: keyData)
     }
 
     // MARK: - 播单改写
@@ -495,9 +670,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 }
                 nextLineIsVariant = false
             } else if line.hasPrefix("#EXT-X-MAP:"), let (uri, uriRange) = extractURIValue(from: line) {
-                // init 分片：AVPlayer 直接拉，只改绝对 https，不改 scheme。
+                // init 分片：split 未开时 AVPlayer 直接拉，只改绝对 https，
+                // 不改 scheme；split 开且该 host 判代理时改回环 URL。
                 let absolute = absoluteURL(uri, base: baseURL)
-                out.append(line.replacingCharacters(in: uriRange, with: absolute.absoluteString))
+                out.append(line.replacingCharacters(in: uriRange, with: segmentURL(for: absolute).absoluteString))
                 nextLineIsVariant = false
             } else if !line.hasPrefix("#"), !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -506,9 +682,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                     // 变体播单行：仍是播单，走拦截器（改 scheme）。
                     out.append(Self.loaderURL(for: absolute).absoluteString)
                 } else {
-                    // 分片行：AVPlayer 直接拉，只改绝对 https，不改 scheme。
-                    // 分片需头时拦截器覆盖不了（-12881），由上层回退 hls.js。
-                    out.append(absolute.absoluteString)
+                    // 分片行：split 未开时 AVPlayer 直接拉，只改绝对 https，
+                    // 不改 scheme（分片需头时拦截器覆盖不了 -12881，由上层回退
+                    // hls.js）；split 开且该 host 判代理时改回环 URL。
+                    out.append(segmentURL(for: absolute).absoluteString)
                 }
                 nextLineIsVariant = false
             } else {
@@ -517,6 +694,134 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             }
         }
         return out.joined(separator: "\n")
+    }
+
+    // MARK: - 按 host 分流（item 7③）
+
+    /// 单 host 分流判决（纯函数）：代理，除非四者全满足才直连——host 干净
+    /// + 本线不要头 + 非一次性 token + 不在强制代理表里。
+    /// “分片默认走代理，干净 host 才直连。”
+    static func shouldProxyHost(host: String, classification: HostClass, needsProxyHeaders: Bool, hasOneTimeToken: Bool, forcedProxyHosts: Set<String>) -> Bool {
+        if forcedProxyHosts.contains(host.lowercased()) { return true }
+        if needsProxyHeaders { return true }
+        if hasOneTimeToken { return true }
+        return classification != .clean
+    }
+
+    /// 播单里所有 distinct host 一次分类（并发 TaskGroup），建 append-only
+    /// 分流表。key/变体/MAP/分片行的 URI 全扫（key 与变体仍走拦截器，
+    /// 不进分流也无妨；扫全量比只扫分片行简单，且 host 集合一致）。
+    /// split 未开时直接返回（表保持空，全直连）；已有判决的 host 跳过
+    /// （变体播单后到也只补新 host）。
+    private func computeHostSplitDecisions(for text: String, baseURL: URL) async {
+        guard splitEnabled else { return }
+        var hosts = Set<String>()
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                if let (uri, _) = extractURIValue(from: line),
+                   let host = absoluteURL(uri, base: baseURL).host?.lowercased() {
+                    hosts.insert(host)
+                }
+            } else if !trimmed.isEmpty {
+                if let host = absoluteURL(trimmed, base: baseURL).host?.lowercased() {
+                    hosts.insert(host)
+                }
+            }
+        }
+        stateLock.lock()
+        let pending = hosts.filter { hostSplitDecisions[$0] == nil }
+        stateLock.unlock()
+        guard !pending.isEmpty else { return }
+        // 只捕获 Sendable 值进 TaskGroup（self 是 NSObject，不进 @Sendable 闭包）。
+        let scope = cookieScope
+        let needsHeaders = needsProxyHeaders
+        let oneTime = hasOneTimeToken
+        let forced = forcedProxyHosts
+        let decided = await withTaskGroup(of: (String, Bool).self) { group in
+            for host in pending {
+                group.addTask {
+                    let cls = await HostClassifier.shared.classify(host: host, scope: scope)
+                    return (host, Self.shouldProxyHost(host: host, classification: cls, needsProxyHeaders: needsHeaders, hasOneTimeToken: oneTime, forcedProxyHosts: forced))
+                }
+            }
+            var out: [String: Bool] = [:]
+            for await (host, proxy) in group {
+                out[host] = proxy
+            }
+            return out
+        }
+        stateLock.lock()
+        for (host, proxy) in decided {
+            hostSplitDecisions[host] = proxy
+        }
+        stateLock.unlock()
+    }
+
+    /// 该 host 的分片走代理还是直连。只在 splitEnabled 时查表；
+    /// 未开 split 或表里没这 host → 直连（旧行为）。
+    private func shouldProxySegments(for host: String?) -> Bool {
+        guard splitEnabled, let host else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return hostSplitDecisions[host.lowercased()] ?? false
+    }
+
+    /// 分片/MAP 的最终 URL：判代理且代理已就绪 → 回环 URL；否则绝对 https。
+    /// 代理没就绪时回落直连 + DEBUG 记一笔（不阻塞播单）。
+    private func segmentURL(for absolute: URL) -> URL {
+        guard shouldProxySegments(for: absolute.host) else { return absolute }
+        stateLock.lock()
+        let proxy = segmentProxy
+        let ready = segmentProxyReady
+        stateLock.unlock()
+        guard let proxy, ready, proxy.isReady,
+              let loopback = proxy.loopbackURL(for: absolute, kind: .segment) else {
+#if DEBUG
+            print("[HLSResourceLoader] segment proxy not ready, direct fallback host=\(absolute.host ?? "-")")
+#endif
+            return absolute
+        }
+        return loopback
+    }
+
+    /// 分片代理的上游头：只发非凭据头（UA + Referer + 模块自定义非敏感头）。
+    /// 分片走代理是为了解决传输（DoH/毒 host），不是为了带头；
+    /// Cookie/Authorization 绝不发给第三方 CDN（isSensitiveHeader 的口径）。
+    private func proxyHeadersForSegments() -> [String: String] {
+        allHeaders.filter { !NetConstants.isSensitiveHeader($0.key) }
+    }
+
+    /// 分片代理服务器：任一 host 判代理时建（只建一次；3 秒内没就绪就放弃，
+    /// 判代理的段回落直连）。未开 split 或无 host 判代理时不建。
+    /// 并发 handle 里两个任务可能同时走到这里——建完后以锁内二次检查为准，
+    /// 只有锁里胜出的那个负责启动。
+    private func ensureSegmentProxyIfNeeded() async {
+        guard splitEnabled else { return }
+        stateLock.lock()
+        let needsProxy = hostSplitDecisions.values.contains(true)
+        let existing = segmentProxy
+        stateLock.unlock()
+        guard needsProxy else { return }
+        if existing != nil { return }
+        let server = LoopbackProxyServer(headers: proxyHeadersForSegments(), cookieScope: cookieScope, playlistCache: playlistCache, refreshHandler: refreshHandler)
+        stateLock.lock()
+        if segmentProxy == nil {
+            segmentProxy = server
+        }
+        let current = segmentProxy
+        stateLock.unlock()
+        guard let current, current === server else { return }
+        server.start { _ in }
+        let ready = await server.waitUntilReady(timeout: 3)
+        stateLock.lock()
+        segmentProxyReady = ready
+        stateLock.unlock()
+        if !ready {
+#if DEBUG
+            print("[HLSResourceLoader] segment proxy not ready in 3s, proxy segments fall back to direct")
+#endif
+        }
     }
 
     /// URI="..."（有引号优先，无引号兜底）。返回（值，值在行内的精确 Range）——

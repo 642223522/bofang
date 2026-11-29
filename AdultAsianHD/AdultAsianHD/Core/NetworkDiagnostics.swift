@@ -2,6 +2,46 @@ import Foundation
 import Network
 import CFNetwork
 
+/// HTTP 响应体上限的分档（item 12）。上限按“内容种类”分，不按调用方——
+/// 同一种内容走哪个入口（模块/拦截器/下载器）都是同一档，错档必杀真内容。
+/// 档位（与 item 9 Downloader 对齐，Batch 5 用同一张表）：
+/// - .moduleText 16 MiB：模块 JSON/文本（真实列表页远小于此，8–16 倍余量）；
+/// - .playlist 4 MiB：HLS 播单（javbraze 的 master 约 230KB / 2316 段，
+///   1 万段的 master 约 1MB，4 倍余量；播单再大就是源站写错了）；
+/// - .segment 64 MiB：单个分片/文件流（10 秒 4K 分片约 31MB，2 倍余量）；
+/// - .download 8 GiB：整文件下载——只允许 stream() 用，data() 传它会
+///   触发 debug 断言（整文件绝不能进缓冲路，否则内存先爆）。
+enum ResponseSizeTier: Sendable {
+    case moduleText
+    case playlist
+    case segment
+    case download
+
+    var cap: Int {
+        switch self {
+        case .moduleText: return 16 * 1024 * 1024
+        case .playlist: return 4 * 1024 * 1024
+        case .segment: return 64 * 1024 * 1024
+        case .download: return 8 * 1024 * 1024 * 1024
+        }
+    }
+}
+
+/// 响应体超过档位上限（item 12）。绝不重试、不回退、不跳闸——超限是
+/// 响应体本身的问题，换路也一样超；熔断器也不该为它跳。
+/// localizedDescription 是中文，界面/日志可直接展示。
+struct ResponseTooLargeError: LocalizedError, Sendable {
+    let cap: Int
+    let actual: Int?
+
+    var errorDescription: String? {
+        if let actual {
+            return "响应体超过上限（上限 \(cap) 字节，实际 \(actual) 字节），已拒绝"
+        }
+        return "响应体超过上限（上限 \(cap) 字节），已拒绝"
+    }
+}
+
 /// 单次网络请求的死因/结果分层：区分 DNS / TCP / TLS / HTTP / WAF，定位真机无节点失败点。
 /// 404 归 .http（"HTTP 响应异常"），超时归 .timeout，连接中途丢归 .transport——
 /// 404 再也不会被写成“超时”，账本/检测页的死因才对得上。
@@ -779,6 +819,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
     /// 处理，代理判定在调用方把关，直连被拒时原错返回。
     private func isTransportFallbackEligible(_ error: Error) -> Bool {
         if error is CancellationError { return false }
+        // item 12：超限错不进兜底——响应体本身有问题，换路也一样超。
+        if error is ResponseTooLargeError { return false }
         let chain = Self.underlyingErrorChain(error as NSError)
         if chain.contains(where: {
             $0.domain == NSURLErrorDomain &&
@@ -855,6 +897,24 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         return chain.contains { $0.domain == NSURLErrorDomain && $0.code == URLError.unsupportedURL.rawValue }
     }
 
+    /// item 7①：该请求是否 DoH-first（Branch 2 条件，data() 与 stream()
+    /// 共用）。偏好 host 必走；无偏好时 classify：毒 → 走；未知 →
+    /// scope 未知干净才走；干净 → 不走。调用方已排除 hasStreamBody /
+    /// 显式代理 / 非 https / 已试过传输 / 强制·熔断 host——classify 只
+    /// 在“无偏好、无强制、无熔断”的 host 上跑，缓存命中时只是锁内一次读。
+    private func isDoHFirst(host: String?, cookieScope: String?) async -> Bool {
+        guard let host, !host.isEmpty else { return false }
+        if DoHFallbackClient.shared.isDoHPreferred(for: host) { return true }
+        switch await HostClassifier.shared.classify(host: host, scope: cookieScope) {
+        case .poisoned:
+            return true
+        case .unknown:
+            return !HostClassifier.shared.isScopeKnownClean(scope: cookieScope)
+        case .clean:
+            return false
+        }
+    }
+
     /// 发请求并采集 URLSessionTaskMetrics。
     /// timeout：单次请求总超时（秒，默认 12s；显式值钳制在 (0, 30]s——<=0 直接
     /// 报超时，不设下限，nil 时默认 12s）——这是真正的总预算，用 deadline
@@ -863,12 +923,20 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
     /// 路由顺序：严格校验 → 强制 host/熔断 host（代理感知 NWConnection，
     /// PAC-only 时回落 URLSession）→ DoH 偏好 host（仅无显式代理时）→
     /// URLSession（残留 socket 一次重试）→ 传输兜底 / -1002 守卫救援。
+    /// tier（item 12）：响应体上限档位，默认 .moduleText；cookieScope
+    ///（item 10）：调用方模块 id，DoH 侧按该 scope 播种/写仓，nil = 不沾仓。
     func data(
         for rawRequest: URLRequest,
         source: String,
         preservedHeaders: [String: String] = [:],
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        tier: ResponseSizeTier = .moduleText,
+        cookieScope: String? = nil
     ) async throws -> (Data, URLResponse) {
+        // item 12：.download 档只允许 stream() 用——整文件进缓冲路，
+        // 内存先爆。debug 下直接断言，release 下按 .segment 兜底。
+        assert(tier != .download, "ResponseSizeTier.download is only valid for stream(), never data()")
+        let effectiveTier: ResponseSizeTier = (tier == .download) ? .segment : tier
         // 0. 严格 URL 校验（原生入口）：非法 URL 直接拒掉，不进 URLSession
         // 冒充 -1002 网络失败。
         guard let url = rawRequest.url, Self.isStrictlyValidHTTPURL(url) else {
@@ -936,7 +1004,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                         preservedHeaders: preservedHeaders,
                         timeout: max(0, deadline.timeIntervalSinceNow),
                         proxy: proxy,
-                        preserveResponseStarted: true
+                        preserveResponseStarted: true,
+                        cookieScope: cookieScope,
+                        maxBytes: effectiveTier.cap
                     )
                 } catch let failure as DoHResponseStartedFailure {
                     // R5-4e：已收到响应头后 body 失败——直接抛原错，不清闸、
@@ -958,15 +1028,16 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             }
         }
 
-        // 2. DoH 偏好 host（之前走 DoH 成功过）：仅无显式代理时直连 DoH；
-        // 代理开着时由代理做 DNS（远程解析本来就是干净的），走 URLSession。
+        // 2. DoH-first（item 7①）：偏好 host、毒 host、未知 host（scope
+        // 未知干净时）走直连 DoH；仅无显式代理时。代理开着时由代理做 DNS
+        //（远程解析本来就是干净的），走 URLSession。
         //（系统 DNS 给的是被污染的 Facebook IP，TCP 黑洞 12 秒。）
         // R5-12/R6-6：Branch 1 已试过传输（triedTransport）时不再重复试。
         if !hasStreamBody,
            !triedTransport,
            proxy == .none,
-           DoHFallbackClient.shared.isDoHPreferred(for: url.host),
-           url.scheme?.lowercased() == "https" {
+           url.scheme?.lowercased() == "https",
+           await isDoHFirst(host: url.host, cookieScope: cookieScope) {
             // R5-4/R5-2：DoH 偏好失效就撤销——取消原样抛；已收到响应头
             // 的错（DoHResponseStartedFailure）直接抛原错，不撤销、不回退
             //（重发会复制请求）；预算耗尽（<=0.2s）也直接抛 DoH 原错，
@@ -977,7 +1048,7 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             let prefRevision = DoHFallbackClient.shared.doHPreferenceSnapshot(for: url.host)
             triedTransport = true
             do {
-                return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: max(0, deadline.timeIntervalSinceNow), preserveResponseStarted: true)
+                return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: max(0, deadline.timeIntervalSinceNow), preserveResponseStarted: true, cookieScope: cookieScope, maxBytes: effectiveTier.cap)
             } catch let failure as DoHResponseStartedFailure {
                 throw failure.underlying
             } catch {
@@ -1012,6 +1083,12 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                     delegate: delegate,
                     timeout: remaining
                 )
+                // item 12 事后兜底（URLSession 分支无流中强制力——
+                // runURLSessionOnce 的 completion 回调只在收齐后给数，
+                // 中途拦不住；超限体绝不返回调用方）。
+                if data.count > effectiveTier.cap {
+                    throw ResponseTooLargeError(cap: effectiveTier.cap, actual: data.count)
+                }
                 let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
                 // R8-1：成功路径的 metrics 等待也要按剩余预算给上限（与错
                 // 误分支同形）——否则只剩 10ms 时仍等满 150ms，data() 会在
@@ -1075,6 +1152,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                     )
                     NetworkDiagnostics.record(event)
                 }
+                // item 12：超限错直接抛——不重试、不兜底、不跳闸（响应体本身
+                // 有问题，换路也一样超；熔断器也不该为它跳）。
+                if error is ResponseTooLargeError { throw error }
                 // F11：剩余预算守门——<= 0.2s 时直接重抛原错，不重试、不 fallback、
                 // 不写假 DoH 事件、不跳闸（-1002 救援与 TTFB 保护在它之前判，
                 // 它们不依赖预算；下面的重试/fallback 路径共用这一道门）。
@@ -1103,7 +1183,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                         source: source,
                         preservedHeaders: preservedHeaders,
                         timeout: max(0, remainingNow),
-                        proxy: currentProxy
+                        proxy: currentProxy,
+                        cookieScope: cookieScope,
+                        maxBytes: effectiveTier.cap
                     )
                 }
                 // F2：响应已开始（收到过任何一跳响应头）后再失败：不再回退到 DoH
@@ -1142,13 +1224,241 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                             source: source,
                             preservedHeaders: preservedHeaders,
                             timeout: max(0, deadline.timeIntervalSinceNow),
-                            proxy: currentProxy
+                            proxy: currentProxy,
+                            cookieScope: cookieScope,
+                            maxBytes: effectiveTier.cap
                         )
                     }
                     throw error
                 }
                 throw error
             }
+        }
+    }
+
+    /// 流式取回（item 7②：LoopbackProxy 的分片/文件上游）。
+    /// DoH 分支走 DoHFallbackClient.performStreamed（真流式 + item 12
+    /// 上限）；URLSession 分支是缓冲的——收齐后包成单块流。
+    /// 缓冲的原因（不是偷懒）：`session.bytes(for:delegate:)` 与 F7 崩溃
+    /// 同款的会话轮换竞态（worker 取 session 与 async 取数之间轮换调用
+    /// finishTasksAndInvalidate 会崩），不敢用；分片在 .segment 64MB
+    /// 上限内缓冲可接受，下载走 .download 档时 Batch 5 再评估。
+    /// 路由与 data() 同款（强制/熔断 → DoH-first → URLSession），但：
+    /// ①流式路不记 DoH 偏好（performStreamed 不记；偏好由缓冲路记）；
+    /// ②DoH 流失败不撤销偏好（段失败不证明 DNS 坏）；③已收到响应头后
+    /// 的失败直接抛原错，不回退（与 data() Branch 2 同款不可重发规则）。
+    /// 本函数内不重试——失败由调用方（代理层/AVPlayer）在段级重试。
+    /// tier 只用于上限（默认 .segment）；cookieScope 同 data()。
+    func stream(
+        for rawRequest: URLRequest,
+        source: String,
+        preservedHeaders: [String: String] = [:],
+        timeout: TimeInterval? = nil,
+        tier: ResponseSizeTier = .segment,
+        cookieScope: String? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>) {
+        guard let url = rawRequest.url, Self.isStrictlyValidHTTPURL(url) else {
+            throw URLError(.badURL)
+        }
+        var request = rawRequest
+        request.assumesHTTP3Capable = false
+        request.allowsExpensiveNetworkAccess = true
+        request.allowsConstrainedNetworkAccess = true
+        let totalDeadline: TimeInterval
+        if let timeout {
+            guard timeout > 0 else { throw URLError(.timedOut) }
+            totalDeadline = min(timeout, 30)
+            request.timeoutInterval = totalDeadline
+        } else {
+            totalDeadline = 12
+            if request.timeoutInterval <= 0 || request.timeoutInterval >= 60 {
+                request.timeoutInterval = 12
+            }
+        }
+        let deadline = Date().addingTimeInterval(totalDeadline)
+        let (proxy, startEpoch) = syncProxyStateAndEpoch()
+        let hasStreamBody = rawRequest.httpBodyStream != nil
+        var triedTransport = false
+
+        // 1. 强制 host / 熔断 host：代理感知流式传输。
+        if !hasStreamBody,
+           url.scheme?.lowercased() == "https",
+           isForcedTransportHost(url.host) || isBreakerTripped(host: url.host) {
+            if !proxy.isPACOnly {
+                triedTransport = true
+                do {
+                    return try await performStreamViaProxyAwareTransport(
+                        request: request,
+                        source: source,
+                        preservedHeaders: preservedHeaders,
+                        timeout: max(0, deadline.timeIntervalSinceNow),
+                        proxy: proxy,
+                        preserveResponseStarted: true,
+                        cookieScope: cookieScope,
+                        maxBytes: tier.cap
+                    )
+                } catch let failure as DoHResponseStartedFailure {
+                    throw failure.underlying
+                } catch {
+                    if error is CancellationError { throw error }
+                    if isForcedTransportHost(url.host) { throw error }
+                    if deadline.timeIntervalSinceNow <= 0.2 { throw error }
+                    // 熔断 host 的 DoH 流失败：清闸后落入下方 URLSession 路
+                    // （与 data() Branch 1 同款；强制 host 已在上面抛了）。
+                    // 偏好不撤销——流式路不记偏好，也没资格撤销缓冲路记的偏好。
+                    clearBreaker(host: url.host, ifEpoch: startEpoch)
+                }
+            }
+        }
+
+        // 2. DoH-first（与 data() Branch 2 同款条件）。
+        if !hasStreamBody,
+           !triedTransport,
+           proxy == .none,
+           url.scheme?.lowercased() == "https",
+           await isDoHFirst(host: url.host, cookieScope: cookieScope) {
+            triedTransport = true
+            do {
+                return try await performStreamViaDoH(
+                    request: request,
+                    source: source,
+                    preservedHeaders: preservedHeaders,
+                    timeout: max(0, deadline.timeIntervalSinceNow),
+                    preserveResponseStarted: true,
+                    cookieScope: cookieScope,
+                    maxBytes: tier.cap
+                )
+            } catch let failure as DoHResponseStartedFailure {
+                throw failure.underlying
+            } catch {
+                if error is CancellationError { throw error }
+                if deadline.timeIntervalSinceNow <= 0.2 { throw error }
+                // DoH 流失败 → 落入下方 URLSession 缓冲路（同一 deadline）。
+            }
+        }
+
+        // 3. URLSession 缓冲路：收齐后包成单块流（见函数头注释）。
+        // 超限体绝不包成流返回；非 HTTP 响应也拒（https 一定是 HTTPURLResponse）。
+        let remaining = max(0, deadline.timeIntervalSinceNow)
+        guard remaining > 0 else { throw URLError(.timedOut) }
+        let started = Date()
+        let networkClassAtStart = PlaybackLedger.networkClass
+        do {
+            let delegate = PerRequestDelegate(
+                originURL: request.url,
+                preservedHeaders: preservedHeaders
+            )
+            let (data, response) = try await runURLSessionOnce(
+                request: request,
+                delegate: delegate,
+                timeout: remaining
+            )
+            if data.count > tier.cap {
+                throw ResponseTooLargeError(cap: tier.cap, actual: data.count)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            recordTransportEvent(source: source, request: request, response: http, bodyData: data, error: nil, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: networkClassAtStart)
+            return (http, AsyncThrowingStream { continuation in
+                continuation.yield(data)
+                continuation.finish()
+            })
+        } catch {
+            recordTransportEvent(source: source, request: request, response: nil, bodyData: nil, error: error, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: networkClassAtStart)
+            throw error
+        }
+    }
+
+    /// 流式版 performViaProxyAwareTransport：无代理走 DoH 流，显式代理
+    /// 走代理流，PAC-only 拒（调用方已排除）。
+    private func performStreamViaProxyAwareTransport(
+        request: URLRequest,
+        source: String,
+        preservedHeaders: [String: String],
+        timeout: TimeInterval,
+        proxy: ActiveSystemProxy,
+        preserveResponseStarted: Bool = false,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>) {
+        switch proxy {
+        case .none:
+            return try await performStreamViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes)
+        case .http, .socks5:
+            return try await performStreamViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes)
+        case .pacOnly:
+            throw URLError(.unsupportedURL)
+        }
+    }
+
+    /// 流式版 performViaDoH：成功不记 DoH 偏好（见 stream() 注释①）；
+    /// preserveResponseStarted 语义与缓冲版一致。
+    private func performStreamViaDoH(
+        request: URLRequest,
+        source: String,
+        preservedHeaders: [String: String],
+        timeout: TimeInterval,
+        preserveResponseStarted: Bool = false,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>) {
+        let started = Date()
+        let networkClassAtStart = PlaybackLedger.networkClass
+        do {
+            let (http, stream) = try await DoHFallbackClient.shared.performStreamed(
+                request: request,
+                preservedHeaders: preservedHeaders,
+                timeout: timeout,
+                cookieScope: cookieScope,
+                maxBytes: maxBytes
+            )
+            recordTransportEvent(source: source, request: request, response: http, bodyData: nil, error: nil, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: networkClassAtStart)
+            return (http, stream)
+        } catch let failure as DoHResponseStartedFailure {
+            recordTransportEvent(source: source, request: request, response: nil, bodyData: nil, error: failure.underlying, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: networkClassAtStart)
+            if preserveResponseStarted {
+                throw failure
+            }
+            throw failure.underlying
+        } catch {
+            recordTransportEvent(source: source, request: request, response: nil, bodyData: nil, error: error, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: networkClassAtStart)
+            throw error
+        }
+    }
+
+    /// 流式版 performViaProxy：成功不记 DoH 偏好（不是 DoH 的功劳）。
+    private func performStreamViaProxy(
+        request: URLRequest,
+        source: String,
+        preservedHeaders: [String: String],
+        timeout: TimeInterval,
+        proxy: ActiveSystemProxy,
+        preserveResponseStarted: Bool = false,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>) {
+        let started = Date()
+        do {
+            let (http, stream) = try await DoHFallbackClient.shared.performStreamed(
+                request: request,
+                preservedHeaders: preservedHeaders,
+                timeout: timeout,
+                viaProxy: proxy,
+                cookieScope: cookieScope,
+                maxBytes: maxBytes
+            )
+            recordTransportEvent(source: source, request: request, response: http, bodyData: nil, error: nil, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: "proxy")
+            return (http, stream)
+        } catch let failure as DoHResponseStartedFailure {
+            recordTransportEvent(source: source, request: request, response: nil, bodyData: nil, error: failure.underlying, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: "proxy")
+            if preserveResponseStarted {
+                throw failure
+            }
+            throw failure.underlying
+        } catch {
+            recordTransportEvent(source: source, request: request, response: nil, bodyData: nil, error: error, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), networkClass: "proxy")
+            throw error
         }
     }
 
@@ -1230,13 +1540,15 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         preservedHeaders: [String: String],
         timeout: TimeInterval,
         proxy: ActiveSystemProxy,
-        preserveResponseStarted: Bool = false
+        preserveResponseStarted: Bool = false,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
     ) async throws -> (Data, URLResponse) {
         switch proxy {
         case .none:
-            return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted)
+            return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes)
         case .http, .socks5:
-            return try await performViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted)
+            return try await performViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes)
         case .pacOnly:
             throw URLError(.unsupportedURL)
         }
@@ -1253,7 +1565,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         source: String,
         preservedHeaders: [String: String],
         timeout: TimeInterval,
-        preserveResponseStarted: Bool = false
+        preserveResponseStarted: Bool = false,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
     ) async throws -> (Data, URLResponse) {
         let started = Date()
         let networkClassAtStart = PlaybackLedger.networkClass
@@ -1264,8 +1578,15 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             let (data, http, _) = try await DoHFallbackClient.shared.perform(
                 request: request,
                 preservedHeaders: preservedHeaders,
-                timeout: timeout
+                timeout: timeout,
+                cookieScope: cookieScope,
+                maxBytes: maxBytes
             )
+            // item 12 事后兜底（DoH 路已在 driveConnection 里流中强制，
+            // 这里是第二道——maxBytes 忘传时也不让超限体漏出去）。
+            if let maxBytes, data.count > maxBytes {
+                throw ResponseTooLargeError(cap: maxBytes, actual: data.count)
+            }
             // R6-2：偏好只在这里记（perform() 内不再逐跳记——逐跳记会把
             // 本次请求的版本号顶上去，导致本次失败时 Branch 2 的条件撤销
             // 静默失效、host 永久钉在已失败的 DoH 路上）。成功才记，
@@ -1298,7 +1619,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         preservedHeaders: [String: String],
         timeout: TimeInterval,
         proxy: ActiveSystemProxy,
-        preserveResponseStarted: Bool = false
+        preserveResponseStarted: Bool = false,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
     ) async throws -> (Data, URLResponse) {
         let started = Date()
         do {
@@ -1306,8 +1629,14 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 request: request,
                 preservedHeaders: preservedHeaders,
                 timeout: timeout,
-                viaProxy: proxy
+                viaProxy: proxy,
+                cookieScope: cookieScope,
+                maxBytes: maxBytes
             )
+            // item 12 事后兜底（同 performViaDoH）。
+            if let maxBytes, data.count > maxBytes {
+                throw ResponseTooLargeError(cap: maxBytes, actual: data.count)
+            }
             // F18：明确经代理，网络类别直接记 "proxy"，不要依赖
             // PlaybackLedger.networkClass 或 metrics 推断（NWConnection 路径
             // 没有 metrics，tx 为 nil 时类别会被记错）。
@@ -1614,18 +1943,20 @@ final class WordPressHTTP: @unchecked Sendable {
 
     /// 发一个 WordPress GET（调用方已拼好 URL 与请求头；只用于 GET）。
     /// 返回原始 body 与 HTTP 响应；挑战/断路器抛 WordPressHTTPError。
-    /// 请求合并 key = method + URL + 影响响应的请求头 + timeout（F27/G2：
-    /// 不同头、不同方法、不同 timeout 的请求不合并）。
+    /// 请求合并 key = method + URL + 影响响应的请求头 + timeout + scope
+    ///（F27/G2：不同头、不同方法、不同 timeout 的请求不合并；item 10：
+    /// 不同 scope 的请求也不合并——A 模块的仓 cookie 绝不能经合并漏进
+    /// B 模块的请求里）。
     /// 等待者取消（R7-7）：每 waiter 挂自己的 CheckedContinuation（不再裸
     /// `await task.value`——它不响应等待者取消，Grok 最小复现钉死），
     /// onCancel 里把该 waiter 的 continuation 摘掉并立即以 CancellationError
     /// 恢复；只有最后一个 waiter 离开时才 cancel 底层（可能还有别的 waiter
     /// 在等）。底层 Task 完成时批量恢复剩余 waiter 的 continuation。
-    func fetch(_ request: URLRequest, source: String, timeout: TimeInterval = 12) async throws -> (Data, HTTPURLResponse) {
+    func fetch(_ request: URLRequest, source: String, timeout: TimeInterval = 12, cookieScope: String? = nil) async throws -> (Data, HTTPURLResponse) {
         // R4-14：已取消的调用方直接出——不加锁、不建 Task、不进 inFlight。
         try Task.checkCancellation()
         guard let url = request.url else { throw URLError(.badURL) }
-        let key = Self.dedupKey(for: request, timeout: timeout)
+        let key = Self.dedupKey(for: request, timeout: timeout, cookieScope: cookieScope)
         let waiterID = UUID()
         // R7-7：加入与挂 continuation 在同一把锁内一次完成（continuation
         // 闭包里做）——条目在加入与挂之间不可能被摘（completeInFlight/
@@ -1652,7 +1983,7 @@ final class WordPressHTTP: @unchecked Sendable {
                         let entryID = UUID()
                         let created = Task<(Data, HTTPURLResponse), Error> {
                             do {
-                                let result = try await self.perform(request, source: source, timeout: timeout)
+                                let result = try await self.perform(request, source: source, timeout: timeout, cookieScope: cookieScope)
                                 self.completeInFlight(key: key, id: entryID, result: .success(result))
                                 return result
                             } catch {
@@ -1677,8 +2008,9 @@ final class WordPressHTTP: @unchecked Sendable {
 
     /// 去重 key：method + URL + 影响响应的请求头（全部请求头按小写名排序后
     /// 拼起来；Cookie/Authorization/自定义头不同 → 不同响应，不能合并；
-    /// 合并方向只求不错合，不过合只是少省一次请求）+ timeout。
-    private static func dedupKey(for request: URLRequest, timeout: TimeInterval) -> String {
+    /// 合并方向只求不错合，不过合只是少省一次请求）+ timeout + scope
+    ///（item 10：scope 不同 → 不同 key，不同模块的请求永不合并）。
+    private static func dedupKey(for request: URLRequest, timeout: TimeInterval, cookieScope: String? = nil) -> String {
         let method = request.httpMethod ?? "GET"
         let url = request.url?.absoluteString ?? ""
         // R3-12：长度前缀编码——"&"/"=" 拼接会碰撞（X: a&y=b 与 X: a + Y: b
@@ -1690,7 +2022,8 @@ final class WordPressHTTP: @unchecked Sendable {
                 return "\(name.utf8.count):\(name)\(pair.value.utf8.count):\(pair.value)"
             }
             .joined()
-        return "\(method) \(url) | \(headers) | timeout=\(timeout)"
+        let scope = cookieScope ?? ""
+        return "\(method) \(url) | \(headers) | timeout=\(timeout) | scope=\(scope.utf8.count):\(scope)"
     }
 
     /// 一个等待者离开：按 waiter id 从集合里摘掉（已摘过则 no-op，保证
@@ -1755,7 +2088,7 @@ final class WordPressHTTP: @unchecked Sendable {
     /// 真正发请求（含单次可控重试）。断路器打开时直接报，不发请求。
     /// F6：一本 deadline——429/5xx/超时重试与 Retry-After/退避全部消耗
     /// 同一个预算，不再每次调 data() 重起一份全额 timeout。
-    private func perform(_ request: URLRequest, source: String, timeout: TimeInterval) async throws -> (Data, HTTPURLResponse) {
+    private func perform(_ request: URLRequest, source: String, timeout: TimeInterval, cookieScope: String? = nil) async throws -> (Data, HTTPURLResponse) {
         // R3-13：请求开始时间——recordSuccess 只清这个时间点之前记的挑战。
         let startedAt = Date()
         let host = request.url?.host?.lowercased() ?? ""
@@ -1799,7 +2132,8 @@ final class WordPressHTTP: @unchecked Sendable {
                     for: request,
                     source: source,
                     preservedHeaders: request.allHTTPHeaderFields ?? [:],
-                    timeout: try remaining()
+                    timeout: try remaining(),
+                    cookieScope: cookieScope
                 )
                 guard let http = response as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)

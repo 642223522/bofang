@@ -452,7 +452,7 @@ final class WidgetHost: @unchecked Sendable {
                 // JS 正在执行时 context 不可能已释放；这行理论上走不到。
                 fatalError("WidgetHost: JSContext 已释放，无法发起请求")
             }
-            return makeHttpGetPromise(in: context, urlString: urlString, options: options, interceptor: interceptor, httpRegistry: httpRegistry, nativePromiseConstructor: promiseStore.constructor, exceptionBox: exceptionBox)
+            return makeHttpGetPromise(in: context, urlString: urlString, options: options, interceptor: interceptor, httpRegistry: httpRegistry, nativePromiseConstructor: promiseStore.constructor, exceptionBox: exceptionBox, moduleIDBox: moduleIDBox)
         }
         http.setValue(httpGet, forProperty: "get")
 
@@ -463,10 +463,25 @@ final class WidgetHost: @unchecked Sendable {
             guard let context else {
                 fatalError("WidgetHost: JSContext 已释放，无法发起请求")
             }
-            return makeHttpPostPromise(in: context, urlString: urlString, body: body, options: options, httpRegistry: httpRegistry, nativePromiseConstructor: promiseStore.constructor, exceptionBox: exceptionBox)
+            return makeHttpPostPromise(in: context, urlString: urlString, body: body, options: options, httpRegistry: httpRegistry, nativePromiseConstructor: promiseStore.constructor, exceptionBox: exceptionBox, moduleIDBox: moduleIDBox)
         }
         http.setValue(httpPost, forProperty: "post")
         widget.setValue(http, forProperty: "http")
+
+        // Widget.webFetch(url, {method, headers, body, timeout}) -> Promise<{status, data, headers, finalUrl, arrayBuffer}>
+        // （item 13：给过不了 JS 挑战的站用的 WebView 取页通道；加法接口，
+        // 现有模块不用动，想用的模块以后再接。回值形状与 http.get 对齐：
+        // data 走 httpDataObject 同款解码——JSON 优先、文本其次、GBK/Shift_JIS
+        // 嗅探兜底；arrayBuffer 是响应体原字节。不走 Widget.http 的 DoH/
+        // URLSession 路，也不进分类拦截器；cookie 在通道自己的浏览器仓里，
+        // 不从模块 headers 进、不进 ModuleCookieStore。）
+        let webFetch: @convention(block) (String, JSValue?) -> JSValue = { [weak context] urlString, options in
+            guard let context else {
+                fatalError("WidgetHost: JSContext 已释放，无法发起请求")
+            }
+            return makeWebFetchPromise(in: context, urlString: urlString, options: options, httpRegistry: httpRegistry, nativePromiseConstructor: promiseStore.constructor, exceptionBox: exceptionBox)
+        }
+        widget.setValue(webFetch, forProperty: "webFetch")
 
         // Widget.storage.get(key) / set(key, value)：同步，UserDefaults，按模块 id 隔离，
         // 前缀 fw.storage.<moduleId>.（P1-11：原来是固定前缀 fw.storage.，任何模块都能
@@ -1672,7 +1687,7 @@ final class WidgetHost: @unchecked Sendable {
         return JSValue(undefinedIn: context)!
     }
 
-    private static func makeHttpGetPromise(in context: JSContext, urlString: String, options: JSValue?, interceptor: CategoryRequestInterceptor, httpRegistry: HTTPRequestRegistry, nativePromiseConstructor: JSValue?, exceptionBox: ExceptionBox) -> JSValue {
+    private static func makeHttpGetPromise(in context: JSContext, urlString: String, options: JSValue?, interceptor: CategoryRequestInterceptor, httpRegistry: HTTPRequestRegistry, nativePromiseConstructor: JSValue?, exceptionBox: ExceptionBox, moduleIDBox: ModuleIDBox) -> JSValue {
         let headers = headers(from: options)
         let timeout = timeoutInterval(from: options)
         let effectiveURL = interceptor.rewrittenURL(for: urlString) ?? urlString
@@ -1690,10 +1705,15 @@ final class WidgetHost: @unchecked Sendable {
                     httpRegistry.unregister(taskID)
                 }
                 do {
+                    // item 10：scope 在 executor 执行时现读（装桥时 id 可能
+                    // 还是预填值，evaluateScript 后才以 meta.id 校正；
+                    // 与 storagePrefix 同款“每次调用现算”）。
+                    let scope = moduleIDBox.id.isEmpty ? nil : moduleIDBox.id
                     let (status, data, responseHeaders, rawData, finalURL) = try await Self.fetchBridgeHTTP(
                         urlString: effectiveURL,
                         headers: headers,
-                        timeout: timeout
+                        timeout: timeout,
+                        cookieScope: scope
                     )
                     await MainActor.run {
                         guard let ctx = box.resolve.context else { return }
@@ -1739,7 +1759,7 @@ final class WidgetHost: @unchecked Sendable {
         return promise
     }
 
-    private static func makeHttpPostPromise(in context: JSContext, urlString: String, body: JSValue?, options: JSValue?, httpRegistry: HTTPRequestRegistry, nativePromiseConstructor: JSValue?, exceptionBox: ExceptionBox) -> JSValue {
+    private static func makeHttpPostPromise(in context: JSContext, urlString: String, body: JSValue?, options: JSValue?, httpRegistry: HTTPRequestRegistry, nativePromiseConstructor: JSValue?, exceptionBox: ExceptionBox, moduleIDBox: ModuleIDBox) -> JSValue {
         let headers = headers(from: options)
         let timeout = timeoutInterval(from: options)
         let bodyData = httpBodyData(from: body)
@@ -1755,12 +1775,15 @@ final class WidgetHost: @unchecked Sendable {
                     httpRegistry.unregister(taskID)
                 }
                 do {
+                    // item 10：scope 在 executor 执行时现读（同 GET）。
+                    let scope = moduleIDBox.id.isEmpty ? nil : moduleIDBox.id
                     let (status, data, responseHeaders, rawData, finalURL) = try await Self.fetchHTTP(
                         urlString: urlString,
                         method: "POST",
                         body: bodyData,
                         headers: headers,
-                        timeout: timeout
+                        timeout: timeout,
+                        cookieScope: scope
                     )
                     await MainActor.run {
                         guard let ctx = box.resolve.context else { return }
@@ -1805,6 +1828,90 @@ final class WidgetHost: @unchecked Sendable {
     }
 
     /// POST 的 body 转 Data：字符串直接 UTF-8；数组/对象转 JSON；没有/空返回 nil。
+    /// Widget.webFetch 的 Promise 构造器（item 13）。
+    /// 与 makeHttpGetPromise 同款结构（原生 Promise 构造器 + executor Task
+    /// 进 httpRegistry 登记表，host 释放时统一取消），区别只有后端：
+    /// 走 WebViewFetchChannel（单例持久化 WKWebView 通道），不走
+    /// Widget.http 的 DoH/URLSession 路；method/body/timeout 都从
+    /// options 里取（body 字符串直接发、对象转 JSON，与 httpBodyData 同款）。
+    private static func makeWebFetchPromise(in context: JSContext, urlString: String, options: JSValue?, httpRegistry: HTTPRequestRegistry, nativePromiseConstructor: JSValue?, exceptionBox: ExceptionBox) -> JSValue {
+        let headers = headers(from: options)
+        let method: String = {
+            guard let raw = options?.objectForKeyedSubscript("method"),
+                  !raw.isUndefined, !raw.isNull else { return "GET" }
+            let value = raw.toString().trimmingCharacters(in: .whitespaces).uppercased()
+            return value.isEmpty ? "GET" : value
+        }()
+        let bodyData = httpBodyData(from: options?.objectForKeyedSubscript("body"))
+        // 超时：通道默认 30 秒（暖机+快路径+WebView 两路都要时间，http.get 的
+        // 12 秒默认不够）；模块显式传了就按显式值，夹在 5–60 秒（超时一本账：
+        // 模块 awaitPromise 窗口约 30 秒，通道超时不能比它大太多，否则模块
+        // 侧先超时、通道还在烧）。
+        let timeout: TimeInterval = {
+            guard let raw = options?.objectForKeyedSubscript("timeout"),
+                  !raw.isUndefined, !raw.isNull else { return 30 }
+            let value = raw.toDouble()
+            guard value.isFinite, value > 0 else { return 30 }
+            let seconds = value > WidgetTimeoutBudget.timeoutMillisThreshold ? (value / 1000.0) : value
+            return min(max(seconds, 5), 60)
+        }()
+        let executor: @convention(block) (JSValue, JSValue) -> Void = { resolve, reject in
+            let box = JSCallbackBox(resolve: resolve, reject: reject)
+            // executor Task 是 detached 的：记进登记表，完事自己注销；
+            // host 释放时由 cancelAll 统一取消（与 GET/POST 同款）。
+            let taskID = UUID()
+            let task = Task {
+                defer {
+                    httpRegistry.unregister(taskID)
+                }
+                do {
+                    guard let url = URL(string: urlString) else {
+                        throw URLError(.badURL)
+                    }
+                    let result = try await WebViewFetchChannel.shared.fetch(
+                        url: url, method: method, headers: headers, body: bodyData, timeout: timeout
+                    )
+                    let contentType = result.headers["content-type"]
+                    let data = Self.httpDataObject(from: result.data, contentType: contentType)
+                    await MainActor.run {
+                        guard let ctx = box.resolve.context else { return }
+                        let resultObject = JSValue(newObjectIn: ctx)!
+                        resultObject.setValue(result.status, forProperty: "status")
+                        resultObject.setValue(data, forProperty: "data")
+                        resultObject.setValue(JSValue(object: result.headers, in: ctx) ?? JSValue(newObjectIn: ctx)!, forProperty: "headers")
+                        resultObject.setValue(result.finalURL, forProperty: "finalUrl")
+                        WidgetHost.installArrayBuffer(from: result.data, in: ctx, on: resultObject)
+                        box.resolve.call(withArguments: [resultObject])
+                    }
+                } catch {
+                    // 传输层错误码透传（与 GET/POST 同款结构化前缀）。
+                    let nsError = error as NSError
+                    let message: String
+                    if nsError.domain == NSURLErrorDomain {
+                        message = "__NATIVE_URLERROR__:\(nsError.code)|\(nsError.localizedDescription)"
+                    } else {
+                        message = error.localizedDescription
+                    }
+                    await MainActor.run {
+                        guard let ctx = box.reject.context else { return }
+                        if let jsError = ctx.objectForKeyedSubscript("Error")?.construct(withArguments: [message]) {
+                            box.reject.call(withArguments: [jsError])
+                        } else {
+                            box.reject.call(withArguments: [message])
+                        }
+                    }
+                }
+            }
+            httpRegistry.register(task, id: taskID)
+        }
+        guard let promiseConstructor = nativePromiseConstructor,
+              !promiseConstructor.isUndefined, !promiseConstructor.isNull,
+              let promise = promiseConstructor.construct(withArguments: [executor]) else {
+            return rejectedPromise(in: context, constructor: nativePromiseConstructor, exceptionBox: exceptionBox, message: "Widget.webFetch 构造 Promise 失败")
+        }
+        return promise
+    }
+
     private static func httpBodyData(from body: JSValue?) -> Data? {
         guard let body, !body.isUndefined, !body.isNull else { return nil }
         if body.isString {
@@ -1855,7 +1962,8 @@ final class WidgetHost: @unchecked Sendable {
         method: String = "GET",
         body: Data? = nil,
         headers: [String: String],
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        cookieScope: String? = nil
     ) async throws -> (status: Int, data: Any, responseHeaders: [String: String], rawData: Data, finalURL: String) {
         guard let url = URL(string: urlString) else {
             throw WidgetHostError.callFailed("链接格式不对：\(urlString)")
@@ -1871,13 +1979,14 @@ final class WidgetHost: @unchecked Sendable {
             for: request,
             source: "widget",
             preservedHeaders: headers,
-            timeout: timeout
+            timeout: timeout,
+            cookieScope: cookieScope
         )
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         // finalUrl：重定向后的最终落点（URLSession 的 response.url 与 DoH 的
         // 末跳 response.url 都是最终 URL）；javtiful 的钩子靠它切 R2 直链，
         // 省掉 AVPlayer 在 mediaserverd 里重走 302 的 1–2 秒。
-        return (status, httpDataObject(from: raw), responseHeaders(from: response), raw, response.url?.absoluteString ?? "")
+        return (status, httpDataObject(from: raw, contentType: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")), responseHeaders(from: response), raw, response.url?.absoluteString ?? "")
     }
 
     /// 桥里模块 GET 的统一入口（run #20）：
@@ -1887,16 +1996,17 @@ final class WidgetHost: @unchecked Sendable {
     private static func fetchBridgeHTTP(
         urlString: String,
         headers: [String: String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        cookieScope: String? = nil
     ) async throws -> (status: Int, data: Any, responseHeaders: [String: String], rawData: Data, finalURL: String) {
         guard let bURL = WPQueryOptimizer.bRewrittenURL(for: urlString) else {
-            return try await fetchHTTP(urlString: urlString, headers: headers, timeout: timeout)
+            return try await fetchHTTP(urlString: urlString, headers: headers, timeout: timeout, cookieScope: cookieScope)
         }
         let host = URL(string: urlString)?.host ?? ""
-        var result = try await fetchWPBridgeTuple(urlString: bURL, headers: headers, timeout: timeout)
+        var result = try await fetchWPBridgeTuple(urlString: bURL, headers: headers, timeout: timeout, cookieScope: cookieScope)
         if WPQueryOptimizer.isStructuralFailure(status: result.status, bodyData: result.rawData) {
             WPQueryCapability.record(host: host, works: false)
-            result = try await fetchWPBridgeTuple(urlString: urlString, headers: headers, timeout: timeout)
+            result = try await fetchWPBridgeTuple(urlString: urlString, headers: headers, timeout: timeout, cookieScope: cookieScope)
         } else {
             WPQueryCapability.record(host: host, works: true)
         }
@@ -1908,7 +2018,8 @@ final class WidgetHost: @unchecked Sendable {
     private static func fetchWPBridgeTuple(
         urlString: String,
         headers: [String: String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        cookieScope: String? = nil
     ) async throws -> (status: Int, data: Any, responseHeaders: [String: String], rawData: Data, finalURL: String) {
         guard let url = URL(string: urlString) else {
             throw WidgetHostError.callFailed("链接格式不对：\(urlString)")
@@ -1919,9 +2030,9 @@ final class WidgetHost: @unchecked Sendable {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        let (raw, response) = try await WordPressHTTP.shared.fetch(request, source: "widget", timeout: timeout)
+        let (raw, response) = try await WordPressHTTP.shared.fetch(request, source: "widget", timeout: timeout, cookieScope: cookieScope)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        return (status, httpDataObject(from: raw), responseHeaders(from: response), raw, response.url?.absoluteString ?? "")
+        return (status, httpDataObject(from: raw, contentType: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")), responseHeaders(from: response), raw, response.url?.absoluteString ?? "")
     }
 
     /// HTTPURLResponse.allHeaderFields 扁平成 [String: String]。
@@ -2164,12 +2275,98 @@ final class WidgetHost: @unchecked Sendable {
 
     /// 响应体能解析成 JSON 就给对象/数组，否则给文本。
     /// 模块里 `typeof data === "object"` 时直接当 JSON 用，文本时 JSON.parse。
-    private static func httpDataObject(from raw: Data) -> Any {
+    /// item 11：charset 嗅探——先 UTF-8（合法 UTF-8 绝不误判成 GBK；19 个
+    /// 封盘站全是 UTF-8，本层对它们零改动）；UTF-8 解不开时才嗅探：
+    /// Content-Type 的 charset= 优先，其次按双字节对合法性给 GBK /
+    /// Shift_JIS 打分（平局判 GBK）；嗅到的串先当 JSON 重试一次，
+    /// 不是 JSON 就当文本返回；嗅探失败回落到原有的有损 UTF-8，永不抛错。
+    private static func httpDataObject(from raw: Data, contentType: String? = nil) -> Any {
         if let json = try? JSONSerialization.jsonObject(with: raw),
            json is [String: Any] || json is [Any] {
             return json
         }
-        return String(data: raw, encoding: .utf8) ?? String(decoding: raw, as: UTF8.self)
+        if let text = String(data: raw, encoding: .utf8) {
+            return text
+        }
+        // 走到这里：raw 不是合法 UTF-8（原路会给有损 UTF-8 串）。
+        if let encoding = charsetEncoding(from: contentType) ?? sniffedEncoding(of: raw),
+           let text = String(data: raw, encoding: encoding) {
+            // GBK JSON：重编码成 UTF-8 后再试一次 JSON，对象优先。
+            if let utf8 = text.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: utf8),
+               json is [String: Any] || json is [Any] {
+                return json
+            }
+            return text
+        }
+        return String(decoding: raw, as: UTF8.self)
+    }
+
+    /// GBK 解码（GB18030 覆盖 GBK 全集）：拼写按 Swift Forums 的已验证写法
+    /// `CFStringEncodings.big5` 同款（CFStringEncodings.GB_18030_2000，
+    /// 另见一处真实 Swift 代码同款用法），见 Batch 3 报告。
+    private static var gbkEncoding: String.Encoding {
+        let cfEncoding = CFStringEncodings.GB_18030_2000
+        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(cfEncoding.rawValue))
+        return String.Encoding(rawValue: nsEncoding)
+    }
+
+    /// 从 Content-Type 头里取 charset=（如 "text/html; charset=gbk"）；
+    /// 只有非 UTF-8 的才返回编码（"utf-8" 返回 nil——走到这里说明
+    /// UTF-8 解码已失败，charset= 说 utf-8 也不再可信，交给嗅探）。
+    /// 认不出的名字也返回 nil（交给嗅探，不硬猜）。
+    private static func charsetEncoding(from contentType: String?) -> String.Encoding? {
+        guard let contentType else { return nil }
+        for part in contentType.split(separator: ";") {
+            let piece = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard piece.lowercased().hasPrefix("charset=") else { continue }
+            let name = piece.dropFirst("charset=".count)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                .lowercased()
+            switch name {
+            case "gbk", "gb2312", "gb18030", "gb-18030", "gb_18030":
+                return gbkEncoding
+            case "shift_jis", "shift-jis", "shiftjis", "sjis", "windows-31j", "cp932":
+                return .shiftJIS
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// 嗅探 GBK 还是 Shift_JIS：按双字节对的合法性打分。
+    /// GBK：首字节 0x81–0xFE，尾字节 0x40–0xFE（除 0x7F）；
+    /// Shift_JIS：首字节 0x81–0x9F / 0xE0–0xFC，尾字节 0x40–0x7E / 0x80–0xFC。
+    /// 单字节 ASCII（< 0x80）不计分；配对失败的字节只跳 1 位重同步，
+    /// 配对成功的跳 2 位；双方都零分返回 nil（调用方回落有损 UTF-8）。
+    /// 平局判 GBK（国内站更多）。
+    private static func sniffedEncoding(of raw: Data) -> String.Encoding? {
+        var gbkScore = 0
+        var sjisScore = 0
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            let b = raw[i]
+            if b < 0x80 {
+                i = raw.index(after: i)
+                continue
+            }
+            guard raw.index(after: i) < raw.endIndex else { break }
+            let b2 = raw[raw.index(after: i)]
+            let gbkPair = (0x81...0xFE).contains(b) && (0x40...0xFE).contains(b2) && b2 != 0x7F
+            let sjisPair = ((0x81...0x9F).contains(b) || (0xE0...0xFC).contains(b))
+                && ((0x40...0x7E).contains(b2) || (0x80...0xFC).contains(b2))
+            if gbkPair { gbkScore += 1 }
+            if sjisPair { sjisScore += 1 }
+            if gbkPair || sjisPair {
+                i = raw.index(i, offsetBy: 2)
+            } else {
+                i = raw.index(after: i)
+            }
+        }
+        if gbkScore == 0 && sjisScore == 0 { return nil }
+        return gbkScore >= sjisScore ? gbkEncoding : .shiftJIS
     }
 
     // MARK: - 对外接口
@@ -2707,7 +2904,7 @@ final class WidgetHost: @unchecked Sendable {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        let (raw, response) = try await WordPressHTTP.shared.fetch(request, source: "wp-direct", timeout: WidgetTimeoutBudget.httpDefaultSeconds)
+        let (raw, response) = try await WordPressHTTP.shared.fetch(request, source: "wp-direct", timeout: WidgetTimeoutBudget.httpDefaultSeconds, cookieScope: meta.id.isEmpty ? nil : meta.id)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let items = try? JSONSerialization.jsonObject(with: raw) as? [[String: Any]]
         return (status, items, raw)
@@ -3108,6 +3305,8 @@ final class WidgetHost: @unchecked Sendable {
                 description: dict["description"] as? String ?? "",
                 playerHint: dict["playerHint"] as? String,
                 referer: (dict["referer"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                // item 18 方案 A：模块声明的正片起点（秒；MissAV 片头拼接用），没给就是 nil。
+                skipToSeconds: dict["skipToSeconds"] as? Double,
                 // 朋友桥标记：模块说这条线要剥广告（onlybokep.js 透传），以前直接丢了。
                 adStrip: (dict["adStrip"] as? Bool) ?? false,
                 // 共享契约（A 路 Models 侧字段）：模块给的 headers/cookie 解析进模型，没给就是 nil，不要丢。

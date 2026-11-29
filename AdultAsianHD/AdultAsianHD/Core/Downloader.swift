@@ -36,6 +36,17 @@ final class Downloader: ObservableObject {
 
     private let fileManager = FileManager.default
 
+    /// 在途下载句柄登记（item 9）：taskId → 该任务的 DownloadRaceBox。
+    /// delete() 用它取消在途 MP4 下载（box.finish(cancelTask: true) 同步取消
+    /// 底层 URLSessionDownloadTask）；任务结束时 downloadOnce 的 defer 注销。
+    /// HLS 没有底层 downloadTask：取消靠取消墓碑（见 cancelledTaskIds），
+    /// 分片循环每次取分片前查墓碑，取消后不再拉新分片。
+    private var inFlightBoxes: [UUID: DownloadRaceBox] = [:]
+    /// 已取消的任务 id 墓碑（item 9）：delete() 写入；下载完成路径（MP4 落盘后 /
+    /// HLS 拼完后）查到墓碑就删文件、不标完成；外层函数退出时 defer 清掉，
+    /// 不长期占内存。墓碑只防“取消与落盘竞速”的窗口，不当永久黑名单。
+    private var cancelledTaskIds: Set<UUID> = []
+
     private var downloadsDirectory: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dir = documents.appendingPathComponent("Downloads", isDirectory: true)
@@ -49,13 +60,16 @@ final class Downloader: ObservableObject {
     /// Documents/Downloads/。进度按已下载分片数算；失败留错误信息。
     /// fMP4（分片是 .m4s）要先写 #EXT-X-MAP 的 init.mp4，再拼分片，拼出来是可播的 .mp4；
     /// .ts 分片直接拼成 .ts。
-    func downloadHLS(_ url: URL, title: String) async {
+    /// headers（item 9）：模块给的头（Referer 等），播单/分片/init 全程带上。
+    func downloadHLS(_ url: URL, title: String, headers: [String: String]? = nil) async {
         let id = UUID()
         tasks.append(DownloadTask(id: id, title: title, progress: 0, state: .downloading, fileURL: nil, errorMessage: nil))
+        // item 9：取消墓碑在本函数退出时清掉（见 cancelledTaskIds）。
+        defer { cancelledTaskIds.remove(id) }
         // destURL 放 do 外面：失败时 catch 里要删残文件（P1-8）。
         var destURL: URL?
         do {
-            let (playlistURL, playlistText) = try await resolveMediaPlaylist(from: url)
+            let (playlistURL, playlistText) = try await resolveMediaPlaylist(from: url, headers: headers)
             let (segments, initURL) = try parsePlaylist(playlistURL, text: playlistText)
             guard !segments.isEmpty else {
                 throw DownloadError.emptyPlaylist
@@ -69,14 +83,24 @@ final class Downloader: ObservableObject {
             defer { try? handle.close() }
             var done = 0
             if let initURL {
-                let initData = try await fetchData(from: initURL)
+                let initData = try await fetchData(from: initURL, headers: headers)
                 try handle.write(contentsOf: initData)
             }
             for segment in segments {
-                let data = try await fetchData(from: segment)
+                // item 9：在途取消——delete() 置了墓碑就停，不再拉新分片；
+                // 已在途的那一次 fetchData 回来后循环顶也会查到墓碑。
+                guard !cancelledTaskIds.contains(id) else { throw CancellationError() }
+                let data = try await fetchData(from: segment, headers: headers)
                 try handle.write(contentsOf: data)
                 done += 1
                 updateTask(id: id) { $0.progress = Double(done) / Double(segments.count) }
+            }
+            // item 9：取消与拼完竞速——最后一片下完、标完成前又被删了，
+            // 文件不能留（UI 条目已由 delete() 摘掉，updateTask 会是 no-op，
+            // 但文件会成孤儿）。
+            if cancelledTaskIds.contains(id) {
+                try? fileManager.removeItem(at: dest)
+                return
             }
             updateTask(id: id) {
                 $0.progress = 1
@@ -102,14 +126,14 @@ final class Downloader: ObservableObject {
     /// 返回媒体播单最终 URL + 已取到的播单文本：媒体播单只 GET 一次（P1-8），
     /// 文本直接复用，不再由 parsePlaylist 重取一次；相对地址一律按重定向后
     /// 的最终 URL 解析，不按原始 URL。
-    private func resolveMediaPlaylist(from url: URL) async throws -> (url: URL, text: String) {
-        let (finalURL, text) = try await fetchTextAndFinalURL(from: url)
+    private func resolveMediaPlaylist(from url: URL, headers: [String: String]? = nil) async throws -> (url: URL, text: String) {
+        let (finalURL, text) = try await fetchTextAndFinalURL(from: url, headers: headers)
         guard text.contains("#EXTM3U") else { throw DownloadError.notPlaylist }
         let variants = parseVariants(text, base: finalURL)
         guard let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) else {
             return (finalURL, text)
         }
-        return try await fetchTextAndFinalURL(from: best.url)
+        return try await fetchTextAndFinalURL(from: best.url, headers: headers)
     }
 
     private func parseVariants(_ text: String, base: URL) -> [(bandwidth: Int, url: URL)] {
@@ -182,16 +206,25 @@ final class Downloader: ObservableObject {
     /// URLSession 直接下载到 Documents/Downloads/。
     /// 断点续传靠系统：下载失败时 URLSession 会在 error 里给 resumeData，
     /// 用它重试一次（Range 续传）；重试也失败就报失败。
-    func downloadMP4(_ url: URL, title: String) async {
+    /// headers（item 9）：模块给的头（Referer 等），经 downloadOnce 放请求上。
+    func downloadMP4(_ url: URL, title: String, headers: [String: String]? = nil) async {
         let id = UUID()
         tasks.append(DownloadTask(id: id, title: title, progress: 0, state: .downloading, fileURL: nil, errorMessage: nil))
+        // item 9：取消墓碑在本函数退出时清掉（见 cancelledTaskIds）。
+        defer { cancelledTaskIds.remove(id) }
         let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
         let destURL = uniqueFileURL(for: title, ext: ext)
         do {
             // P0-4：落盘已在 downloadOnce 的 completion handler 返回前同步完成
             //（见 finishDownload），这里拿到的就是最终地址，不再 await 返回后
             // 才 moveItem——临时文件那时可能已被系统删掉。
-            let finalURL = try await downloadFileWithResume(from: url, taskId: id, destURL: destURL)
+            let finalURL = try await downloadFileWithResume(from: url, taskId: id, destURL: destURL, headers: headers)
+            // item 9：取消与落盘竞速——delete() 已置墓碑时文件不能留
+            //（UI 条目已摘，updateTask 会是 no-op，但文件会成孤儿）。
+            if cancelledTaskIds.contains(id) {
+                try? fileManager.removeItem(at: finalURL)
+                return
+            }
             updateTask(id: id) {
                 $0.progress = 1
                 $0.state = .completed
@@ -206,12 +239,12 @@ final class Downloader: ObservableObject {
         }
     }
 
-    private func downloadFileWithResume(from url: URL, taskId: UUID, destURL: URL) async throws -> URL {
+    private func downloadFileWithResume(from url: URL, taskId: UUID, destURL: URL, headers: [String: String]? = nil) async throws -> URL {
         var resumeData: Data?
         var lastError: Error?
         for _ in 0..<2 { // 最多下两次：第一次 + 一次 resume 重试
             do {
-                return try await downloadOnce(from: url, resumeData: resumeData, taskId: taskId, destURL: destURL)
+                return try await downloadOnce(from: url, resumeData: resumeData, taskId: taskId, destURL: destURL, headers: headers)
             } catch let failure as ResumeFailure {
                 if let data = failure.resumeData {
                     resumeData = data
@@ -228,8 +261,12 @@ final class Downloader: ObservableObject {
     /// 观察者由完成盒持有、完成/取消时释放；取消经 withTaskCancellationHandler
     /// 同步取消底层任务（P0-5：旧实现用可变 var timer，被 @Sendable 的完成回调
     /// 捕获并跨线程读写，是数据竞争 + Swift 6 硬编译错，且取消停不掉任务）。
-    private func downloadOnce(from url: URL, resumeData: Data?, taskId: UUID, destURL: URL) async throws -> URL {
+    private func downloadOnce(from url: URL, resumeData: Data?, taskId: UUID, destURL: URL, headers: [String: String]? = nil) async throws -> URL {
         let box = DownloadRaceBox()
+        // item 9：在途句柄登记——delete() 用它取消底层 downloadTask；
+        // 本函数退出（成功/失败/取消任一路径）时 defer 注销。
+        inFlightBoxes[taskId] = box
+        defer { inFlightBoxes.removeValue(forKey: taskId) }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
                 // 父任务在进 continuation 前已被取消时 onCancel 先跑、盒子已 finish，
@@ -244,11 +281,16 @@ final class Downloader: ObservableObject {
                     task = URLSession.shared.downloadTask(withResumeData: resumeData, completionHandler: finish)
                 } else {
                     // MP4 直下也带 iPhone UA（P1-8；与 fetchData 同款）：
-                    // 部分 CDN 拒默认 UA。Referer/Cookie 要按线传，
-                    // downloadMP4 入口只有 URL+title、无 headers 入口，
-                    // 改接口留下一轮，这里不发明新参数。
+                    // 部分 CDN 拒默认 UA。item 9：模块给的头（Referer 等）
+                    // 经 downloadMP4(headers:) 传进来，放请求上；续传重试
+                    // 用 resumeData 时不重建请求（系统自己带原请求头续传）。
                     var request = URLRequest(url: url)
                     request.setValue(NetConstants.iPhoneUserAgent, forHTTPHeaderField: "User-Agent")
+                    if let headers {
+                        for (key, value) in headers {
+                            request.setValue(value, forHTTPHeaderField: key)
+                        }
+                    }
                     task = URLSession.shared.downloadTask(with: request, completionHandler: finish)
                 }
                 box.installTask(task)
@@ -325,24 +367,41 @@ final class Downloader: ObservableObject {
     // MARK: - 小工具
 
     /// 取播单文本 + 重定向后的最终 URL（P1-8：相对地址按最终 URL 解析）。
-    private func fetchTextAndFinalURL(from url: URL) async throws -> (url: URL, text: String) {
-        let (data, response) = try await fetchDataWithResponse(from: url)
+    private func fetchTextAndFinalURL(from url: URL, headers: [String: String]? = nil) async throws -> (url: URL, text: String) {
+        let (data, response) = try await fetchDataWithResponse(from: url, headers: headers)
         guard let text = String(data: data, encoding: .utf8) else {
             throw DownloadError.badResponse
         }
         return (response.url ?? url, text)
     }
 
-    private func fetchData(from url: URL) async throws -> Data {
-        try await fetchDataWithResponse(from: url).data
+    private func fetchData(from url: URL, headers: [String: String]? = nil) async throws -> Data {
+        try await fetchDataWithResponse(from: url, headers: headers).data
     }
 
-    private func fetchDataWithResponse(from url: URL) async throws -> (data: Data, response: URLResponse) {
+    private func fetchDataWithResponse(from url: URL, headers: [String: String]? = nil) async throws -> (data: Data, response: URLResponse) {
         var request = URLRequest(url: url)
         request.setValue(NetConstants.iPhoneUserAgent, forHTTPHeaderField: "User-Agent")
+        // item 9：模块给的头（Referer 等）放请求上；DiagnosticHTTPClient 的
+        // preservedHeaders 在重定向时原样补回（同源敏感头除外）。
+        if let headers {
+            for (key, value) in headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+        }
         request.timeoutInterval = 60
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            // item 9：走 DiagnosticHTTPClient（DoH 优先 + 节点回落 + 断路器），
+            // 与播放同一条传输；source 记 "downloader"。播单文本 tier .playlist
+            //（4MB 上限），分片/init tier .segment（64MB）。
+            // 注意：data() 把 timeout 钳到 30 秒——单次取分片/播单预算由 60 秒
+            // 变 30 秒（传输层“一本账”上限）；整文件下载走 downloadOnce 磁盘路，
+            // 不受影响。
+            let (data, response) = try await DiagnosticHTTPClient.shared.data(
+                for: request, source: "downloader",
+                preservedHeaders: headers ?? [:], timeout: 60,
+                tier: url.pathExtension.lowercased() == "m3u8" ? .playlist : .segment
+            )
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw DownloadError.httpStatus(http.statusCode)
             }
@@ -366,10 +425,19 @@ final class Downloader: ObservableObject {
 
     /// delete 是 removeTask 的别名（界面层 MyView 调 downloader.delete(task)，
     /// 左滑 destructive“删除”）。
-    /// （P1-8：已落盘的文件一起删掉，不留孤儿文件；正在下（fileURL 为 nil）
-    /// 的任务这里停不掉——downloadOnce/downloadHLS 的底层任务句柄没存下来，
-    /// 取消在途下载要改接口存 Task 句柄，留下一轮。）
+    /// （P1-8：已落盘的文件一起删掉，不留孤儿文件。item 9：在途也能停了——
+    /// MP4 的 DownloadRaceBox 句柄在 inFlightBoxes 里，finish(cancelTask:)
+    /// 同步取消底层 downloadTask；HLS 置取消墓碑，分片循环下一次取分片前
+    /// 停下；取消与落盘竞速时完成路径查墓碑删文件、不标完成。）
     func delete(_ task: DownloadTask) {
+        // item 9：先置墓碑、再取消句柄——墓碑在先保证取消与落盘的竞速窗口
+        // 里完成路径一定能看到取消（box.finish 抢不到提交权时墓碑兜底）。
+        cancelledTaskIds.insert(task.id)
+        if let box = inFlightBoxes.removeValue(forKey: task.id) {
+            // 提交进行中（commitClaimed）时 finish 返回 false、不取消任务——
+            // 文件已在落盘，墓碑会让 downloadMP4 的完成路径把它删掉。
+            _ = box.finish(.failure(CancellationError()), cancelTask: true)
+        }
         if let fileURL = task.fileURL {
             try? fileManager.removeItem(at: fileURL)
         }

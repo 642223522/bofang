@@ -195,7 +195,9 @@ final class DoHFallbackClient: @unchecked Sendable {
     /// 污染 IP 段（Meta/Facebook）：系统 DNS 与 AliDoH 在手机网络上都返回过
     /// 这些段的假 IP（192.133.77.191、157.240.17.35、66.220.147.11），
     /// TCP 连过去直接黑洞。DoH 答案命中即拒。
-    private static func isPoisonedIP(_ ip: String) -> Bool {
+    /// internal（非 private）：HostClassifier.classify() 要用同一张表判
+    /// 系统解析器给的 IP（与 AVPlayer 同一个 mDNSResponder 看到的地址）。
+    static func isPoisonedIP(_ ip: String) -> Bool {
         let lower = ip.lowercased()
         if lower.contains(":") {
             // IPv6：2a03:2880::/32（Facebook 段）。
@@ -308,10 +310,16 @@ final class DoHFallbackClient: @unchecked Sendable {
         request rawRequest: URLRequest,
         preservedHeaders: [String: String],
         timeout: TimeInterval,
-        viaProxy: ActiveSystemProxy? = nil
+        viaProxy: ActiveSystemProxy? = nil,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
     ) async throws -> (data: Data, response: HTTPURLResponse, remoteIP: String) {
-        var currentReq = rawRequest
-        let originURL = rawRequest.url
+        // item 10 策略 A：入口按调用方 scope 播种仓 cookie（加法；请求头里的
+        // 显式 Cookie 优先）。播种进“原始请求”本身——redirectRequest 的种子
+        // 取自原始请求，只播进 currentReq 的话第一次重定向就把仓 cookie 丢了。
+        let seededRequest = ModuleCookieStore.shared.seed(into: rawRequest, scope: cookieScope)
+        var currentReq = seededRequest
+        let originURL = seededRequest.url
         // 请求内 cookie jar：跳转时把上跳的 Set-Cookie 带到下跳（Cloudflare
         // 的 cf_clearance 就靠这个不断挑战循环；jar 只活在这一次请求里，
         // 不进共享存储，跨请求不持久化）。
@@ -359,7 +367,8 @@ final class DoHFallbackClient: @unchecked Sendable {
                         host: host,
                         proxy: proxy,
                         request: currentReq,
-                        timeout: min(perHopTimeout, remaining())
+                        timeout: min(perHopTimeout, remaining()),
+                        maxBytes: maxBytes
                     )
                     // R4-8：remoteIP 只用于展示（诊断事件的 remoteAddress），
                     // 代理标签不是 IP——返回空串，展示层空值即“经代理”。
@@ -422,7 +431,8 @@ final class DoHFallbackClient: @unchecked Sendable {
                             host: host,
                             ip: ip,
                             request: currentReq,
-                            timeout: min(perIPTimeout, remaining())
+                            timeout: min(perIPTimeout, remaining()),
+                            maxBytes: maxBytes
                         )
                         succeeded = (res.0, res.1, ip, res.2)
                         // R6-2：perform() 内不再记偏好——逐跳记会把本次请求
@@ -459,45 +469,15 @@ final class DoHFallbackClient: @unchecked Sendable {
             // 下一跳建连失败时仍算已开始，不可重发。
             sawResponse = true
 
-            // 本跳的 Set-Cookie 收进 jar（每条原始头行单独解析——
-            // parseHTTP11Response 的 [String: String] 会丢多值）。
-            // host-only 与否从原始头行看有没有 Domain 属性（F5a）；
-            // 过期 cookie 不进 jar，但范围键记进 expiredKeys（F5/R3-10：
-            // 种子里的旧 cookie 下一跳要删掉，但只删范围匹配的）；
-            // fresh cookie 到达时按同样的 (name, domain, path) 撤销过期键。
-            for rawValue in hop.setCookieValues {
-                let hasDomainAttr = Self.setCookieHasDomainAttribute(rawValue)
-                let parsed = HTTPCookie.cookies(
-                    withResponseHeaderFields: ["Set-Cookie": rawValue],
-                    for: hop.response.url ?? url
-                )
-                for cookie in parsed {
-                    cookieJar.removeAll {
-                        $0.cookie.name == cookie.name
-                            && Self.normalizedCookieDomain($0.cookie.domain) == Self.normalizedCookieDomain(cookie.domain)
-                            && $0.cookie.path == cookie.path
-                    }
-                    let key = ExpiredCookieKey(
-                        name: cookie.name,
-                        domain: Self.normalizedCookieDomain(cookie.domain),
-                        hostOnly: !hasDomainAttr,
-                        path: cookie.path
-                    )
-                    if cookie.expiresDate == nil || cookie.expiresDate! > Date() {
-                        cookieJar.append(JarCookie(cookie: cookie, hostOnly: !hasDomainAttr))
-                        expiredKeys.remove(key)
-                    } else {
-                        expiredKeys.insert(key)
-                    }
-                }
-            }
+            // 本跳的 Set-Cookie 收进 jar + 该 scope 的仓（见 applySetCookies）。
+            Self.applySetCookies(hop.setCookieValues, for: hop.response.url ?? url, jar: &cookieJar, expiredKeys: &expiredKeys, scope: cookieScope)
 
             // 处理 301/302/303/307/308 重定向
             if let nextReq = Self.redirectRequest(
                 after: hop.response,
                 from: currentReq,
                 originURL: originURL,
-                originRequest: rawRequest,
+                originRequest: seededRequest,
                 preservedHeaders: preservedHeaders,
                 cookies: cookieJar,
                 expiredKeys: expiredKeys
@@ -506,6 +486,145 @@ final class DoHFallbackClient: @unchecked Sendable {
                 continue
             }
             return (hop.data, hop.response, hop.remoteIP)
+        }
+        throw finishError(URLError(.httpTooManyRedirects))
+    }
+
+    /// 流式取回（item 7②：LoopbackProxy 的分片/文件上游）。与 perform() 的
+    /// 区别只有一个：body 不攒成 Data，头一到就把 (response, stream) 交出去，
+    /// 之后按帧把 body 块喂给 stream。
+    /// 语义与 perform() 对齐：同款 DoH 解析 + IP 轮询（最多 4 IP）+ 系统代理
+    /// 分支 + 最多 6 跳重定向 + 同款 jar/expiredKeys/仓写入（每跳 Set-Cookie
+    /// 经 applySetCookies）；同款取消语义（取消原样抛，NWConnection 同步取消）。
+    /// maxBytes：段/文件上限（item 12）——Content-Length 预判 + body 边收
+    /// 边判，超了流以 ResponseTooLargeError 终结；nil = 不限。
+    /// 注意两点：①流式路不记 DoH 偏好（markDoHPreferred 只在整次 perform()
+    /// 成功后记一次；流是逐块成功，无法在“整次成功”处记——偏好仍由同 host
+    /// 的模块/播单请求（缓冲路）记，流式路只读偏好）；②3xx 重定向：头已到
+    /// 不能再原地跟跳（body 已在流里）——3xx 响应的流直接丢弃（生产者仍把
+    /// 帧收完再终结，受 maxBytes 封顶，不会悬住连接；3xx body 本来就极小），
+    /// 再按 redirectRequest 建下一跳继续。
+    func performStreamed(
+        request rawRequest: URLRequest,
+        preservedHeaders: [String: String],
+        timeout: TimeInterval,
+        viaProxy: ActiveSystemProxy? = nil,
+        cookieScope: String? = nil,
+        maxBytes: Int? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>) {
+        let seededRequest = ModuleCookieStore.shared.seed(into: rawRequest, scope: cookieScope)
+        var currentReq = seededRequest
+        let originURL = seededRequest.url
+        if timeout <= 0 { throw URLError(.timedOut) }
+        let absoluteDeadline = Date().addingTimeInterval(timeout)
+        let remaining: () -> TimeInterval = { max(0, absoluteDeadline.timeIntervalSinceNow) }
+        var sawResponse = false
+        func finishError(_ err: Error) -> Error {
+            if err is CancellationError || !sawResponse { return err }
+            return DoHResponseStartedFailure(underlying: err)
+        }
+        var cookieJar: [JarCookie] = []
+        var expiredKeys: Set<ExpiredCookieKey> = []
+        for _ in 0..<6 {
+            guard let url = currentReq.url,
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host, !host.isEmpty else {
+                throw finishError(URLError(.badURL))
+            }
+            guard remaining() > 0 else { throw finishError(URLError(.timedOut)) }
+            let perHopTimeout = min(min(max(timeout / 2, 4), 10), remaining())
+            let hop: (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>, remoteIP: String, setCookieValues: [String])
+            if let proxy = viaProxy, proxy.isExplicitProxy {
+                do {
+                    hop = try await fetchSingleHopViaProxyCoreStreamed(
+                        url: url,
+                        host: host,
+                        proxy: proxy,
+                        request: currentReq,
+                        timeout: min(perHopTimeout, remaining()),
+                        maxBytes: maxBytes
+                    )
+                } catch let failure as DoHTransportFailure {
+                    if failure.responseStarted || sawResponse { throw DoHResponseStartedFailure(underlying: failure.underlying) }
+                    throw failure.underlying
+                } catch {
+                    throw finishError(error)
+                }
+            } else {
+                let ips: [String]
+                do {
+                    switch try await resolveIPs(host: host, deadline: absoluteDeadline) {
+                    case .resolved(let resolvedIPs):
+                        ips = resolvedIPs
+                    case .nxdomain:
+                        throw DoHResolutionError.nxdomain(host: host)
+                    case .resolversUnreachable:
+                        throw DoHResolutionError.resolversUnreachable(host: host)
+                    case .allCandidatesRejected:
+                        throw DoHResolutionError.allCandidatesRejected(host: host)
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    if sawResponse { throw DoHResponseStartedFailure(underlying: error) }
+                    throw error
+                }
+                guard !ips.isEmpty else {
+                    let err = URLError(.cannotFindHost)
+                    if sawResponse { throw DoHResponseStartedFailure(underlying: err) }
+                    throw err
+                }
+                var lastError: Error = URLError(.cannotConnectToHost)
+                var succeeded: (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>, remoteIP: String, setCookieValues: [String])?
+                let candidates = Array(ips.prefix(4))
+                for (index, ip) in candidates.enumerated() {
+                    if Task.isCancelled { throw CancellationError() }
+                    guard remaining() > 0 else { throw finishError(URLError(.timedOut)) }
+                    let ipsLeft = candidates.count - index
+                    let perIPTimeout = min(perHopTimeout, max(2, remaining() / Double(max(ipsLeft, 1))))
+                    do {
+                        succeeded = try await fetchSingleHopCoreStreamed(
+                            url: url,
+                            host: host,
+                            ip: ip,
+                            request: currentReq,
+                            timeout: min(perIPTimeout, remaining()),
+                            maxBytes: maxBytes
+                        )
+                        break
+                    } catch let failure as DoHTransportFailure {
+                        if failure.responseStarted { throw DoHResponseStartedFailure(underlying: failure.underlying) }
+                        lastError = failure.underlying
+                        continue
+                    } catch {
+                        if error is CancellationError { throw error }
+                        lastError = error
+                        continue
+                    }
+                }
+                guard let s = succeeded else {
+                    if lastError is CancellationError { throw lastError }
+                    if sawResponse { throw DoHResponseStartedFailure(underlying: lastError) }
+                    throw lastError
+                }
+                hop = s
+            }
+            sawResponse = true
+            Self.applySetCookies(hop.setCookieValues, for: hop.response.url ?? url, jar: &cookieJar, expiredKeys: &expiredKeys, scope: cookieScope)
+            if let nextReq = Self.redirectRequest(
+                after: hop.response,
+                from: currentReq,
+                originURL: originURL,
+                originRequest: seededRequest,
+                preservedHeaders: preservedHeaders,
+                cookies: cookieJar,
+                expiredKeys: expiredKeys
+            ) {
+                // 3xx：当前流是该 3xx 响应的 body，直接丢弃（见函数头注释②），
+                // 按重定向建下一跳继续。
+                currentReq = nextReq
+                continue
+            }
+            return (hop.response, hop.stream)
         }
         throw finishError(URLError(.httpTooManyRedirects))
     }
@@ -601,7 +720,7 @@ final class DoHFallbackClient: @unchecked Sendable {
         merged.removeAll { pair in
             expiredKeys.contains { Self.expiredKeyAppliesToSeed($0, name: pair.name, domain: pair.domain) }
         }
-        let matching = cookies.filter { Self.cookieMatches($0, url: nextURL) }
+        let matching = cookies.filter { Self.cookieMatches(cookie: $0.cookie, hostOnly: $0.hostOnly, url: nextURL) }
         // 按 name 分组（保持首次出现顺序）；组内按 path 长度降序——最具体的在前。
         var namesInOrder: [String] = []
         var byName: [String: [JarCookie]] = [:]
@@ -701,6 +820,52 @@ final class DoHFallbackClient: @unchecked Sendable {
         return key.path == "/"
     }
 
+    /// 本跳的 Set-Cookie 收进 jar + 该 scope 的仓。perform() 与
+    /// performStreamed() 共用——两处的循环体必须一致，否则流式路的 jar 与
+    /// 仓会跟缓冲路漂移。
+    /// 每条原始头行单独解析（parseHTTP11Response 的 [String: String] 会丢
+    /// 多值）；host-only 与否从原始头行看有没有 Domain 属性（F5a）；过期
+    /// cookie 不进 jar，但范围键记进 expiredKeys（F5/R3-10：种子里的旧
+    /// cookie 下一跳要删掉，但只删范围匹配的）；fresh cookie 到达时按同样的
+    /// (name, domain, path) 撤销过期键。同一条 Set-Cookie 也写进该 scope
+    /// 的仓（item 10：新鲜进仓、过期从仓里删 + 记过期键），下次请求播种时
+    /// 接着用；scope 为 nil 时不写仓（非模块调用不沾仓）。
+    private static func applySetCookies(
+        _ values: [String],
+        for responseURL: URL,
+        jar: inout [JarCookie],
+        expiredKeys: inout Set<ExpiredCookieKey>,
+        scope: String?
+    ) {
+        for rawValue in values {
+            let hasDomainAttr = Self.setCookieHasDomainAttribute(rawValue)
+            let parsed = HTTPCookie.cookies(
+                withResponseHeaderFields: ["Set-Cookie": rawValue],
+                for: responseURL
+            )
+            for cookie in parsed {
+                jar.removeAll {
+                    $0.cookie.name == cookie.name
+                        && Self.normalizedCookieDomain($0.cookie.domain) == Self.normalizedCookieDomain(cookie.domain)
+                        && $0.cookie.path == cookie.path
+                }
+                let key = ExpiredCookieKey(
+                    name: cookie.name,
+                    domain: Self.normalizedCookieDomain(cookie.domain),
+                    hostOnly: !hasDomainAttr,
+                    path: cookie.path
+                )
+                if cookie.expiresDate == nil || cookie.expiresDate! > Date() {
+                    jar.append(JarCookie(cookie: cookie, hostOnly: !hasDomainAttr))
+                    expiredKeys.remove(key)
+                } else {
+                    expiredKeys.insert(key)
+                }
+                ModuleCookieStore.shared.note(cookie: cookie, hostOnly: !hasDomainAttr, scope: scope)
+            }
+        }
+    }
+
     /// host 是否为 IP 字面量（IPv4 四段数字 / 含冒号的 IPv6）：IP 上后缀匹配
     /// 无意义，cookie 只精确匹配。
     private static func isIPAddressLiteral(_ host: String) -> Bool {
@@ -715,15 +880,16 @@ final class DoHFallbackClient: @unchecked Sendable {
     /// host；domain cookie 才允许子域后缀匹配；IP 字面量 host 只精确匹配。
     /// jar 的域名匹配本身就是跨域守卫——只有 domain 匹配目标 host 的 cookie
     /// 才会被带上，不再另加 sameOrigin 门。
-    private static func cookieMatches(_ entry: JarCookie, url: URL) -> Bool {
-        let cookie = entry.cookie
+    /// internal（非 private）：ModuleCookieStore.seed() 播种时用同一套匹配，
+    /// 不另写一份（两份 RFC 6265 子集迟早漂移）。
+    static func cookieMatches(cookie: HTTPCookie, hostOnly: Bool, url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         if cookie.isSecure && url.scheme?.lowercased() != "https" { return false }
         if let exp = cookie.expiresDate, exp <= Date() { return false }
         let domain = cookie.domain.lowercased()
         let hostOK: Bool = {
             if Self.isIPAddressLiteral(host) { return host == domain }
-            if entry.hostOnly { return host == domain }
+            if hostOnly { return host == domain }
             if domain.hasPrefix(".") {
                 let bare = String(domain.dropFirst())
                 return host == bare || host.hasSuffix("." + bare)
@@ -952,7 +1118,8 @@ final class DoHFallbackClient: @unchecked Sendable {
         host: String,
         ip: String,
         request: URLRequest,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maxBytes: Int? = nil
     ) async throws -> (Data, HTTPURLResponse, [String]) {
         let portNum = UInt16(url.port ?? 443)
         guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
@@ -966,7 +1133,8 @@ final class DoHFallbackClient: @unchecked Sendable {
             params: params,
             wireData: wireData,
             timeout: timeout,
-            method: request.httpMethod ?? "GET"
+            method: request.httpMethod ?? "GET",
+            maxBytes: maxBytes
         )
         do {
             return try parseHTTP11Response(rawResponse, url: url, method: request.httpMethod ?? "GET")
@@ -1003,7 +1171,8 @@ final class DoHFallbackClient: @unchecked Sendable {
         host: String,
         proxy: ActiveSystemProxy,
         request: URLRequest,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maxBytes: Int? = nil
     ) async throws -> (Data, HTTPURLResponse, [String]) {
         let portNum = UInt16(url.port ?? 443)
         guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
@@ -1021,7 +1190,8 @@ final class DoHFallbackClient: @unchecked Sendable {
             params: params,
             wireData: wireData,
             timeout: timeout,
-            method: request.httpMethod ?? "GET"
+            method: request.httpMethod ?? "GET",
+            maxBytes: maxBytes
         )
         do {
             return try parseHTTP11Response(rawResponse, url: url, method: request.httpMethod ?? "GET")
@@ -1042,7 +1212,8 @@ final class DoHFallbackClient: @unchecked Sendable {
         params: NWParameters,
         wireData: Data,
         timeout: TimeInterval,
-        method: String
+        method: String,
+        maxBytes: Int? = nil
     ) async throws -> Data {
         let queue = DispatchQueue(label: "com.liudehen.xiaoshipin.doh.conn.\(UUID().uuidString)")
         let conn = NWConnection(to: endpoint, using: params)
@@ -1062,6 +1233,9 @@ final class DoHFallbackClient: @unchecked Sendable {
             private var waitingTimer: DispatchWorkItem?
             private var timeoutTimer: DispatchWorkItem?
             private var responseStarted = false
+            // item 12：最终响应头里 body 的起始下标（头块分隔符后一位）。
+            // 头一到就记下——Content-Length 预判与 body 字节计数都以它为界。
+            private var bodyStart: Data.Index?
 
             func set(_ c: CheckedContinuation<Data, Error>) {
                 lock.lock()
@@ -1116,6 +1290,18 @@ final class DoHFallbackClient: @unchecked Sendable {
                 lock.lock()
                 defer { lock.unlock() }
                 return responseStarted
+            }
+            /// 记下 body 起始下标（只记第一次——头块分隔符唯一，后续 receive
+            /// 不再改写；Data 下标是整数偏移，buffer 增长后仍有效）。
+            func markHeadParsed(bodyStart: Data.Index) {
+                lock.lock()
+                if self.bodyStart == nil { self.bodyStart = bodyStart }
+                lock.unlock()
+            }
+            var headBodyStart: Data.Index? {
+                lock.lock()
+                defer { lock.unlock() }
+                return bodyStart
             }
             func setWaitingTimer(_ item: DispatchWorkItem?) {
                 lock.lock()
@@ -1172,9 +1358,33 @@ final class DoHFallbackClient: @unchecked Sendable {
                         }
                         let buf = box.currentBuffer()
                         // F4：缓冲里已出现最终（非 1xx）响应头块即记下。
-                        if !box.isResponseStarted,
-                           case .finalBlock = Self.skipInterimResponses(in: buf, from: buf.startIndex) {
+                        // 同一次 skip 结果复用给 item 12 的上限预判——
+                        // 头一到就按 Content-Length 判（超上限直接拒，不再等
+                        // body 下完）；bodyless（HEAD/204/304）不判，它的
+                        // Content-Length 不是 body 长度。
+                        let skip = Self.skipInterimResponses(in: buf, from: buf.startIndex)
+                        if !box.isResponseStarted, case .finalBlock = skip {
                             box.markResponseStarted()
+                        }
+                        if let maxBytes, box.headBodyStart == nil,
+                           case .finalBlock(let blockStart, let sepRange, let code) = skip,
+                           method.uppercased() != "HEAD", code != 204, code != 304 {
+                            box.markHeadParsed(bodyStart: sepRange.upperBound)
+                            if let declared = Self.contentLengthIfPresent(in: buf, blockStart: blockStart, sepRange: sepRange),
+                               declared > maxBytes {
+                                fail(ResponseTooLargeError(cap: maxBytes, actual: declared))
+                                return
+                            }
+                        }
+                        // item 12：无 Content-Length 时按 body 字节数边收边判——
+                        // 超上限立刻断，不等 body 收齐。bodyStart 是整数下标，
+                        // buf 增长后仍有效；body 字节数 = 总长 − body 起点。
+                        if let maxBytes, let bodyStart = box.headBodyStart {
+                            let bodyBytes = buf.endIndex - bodyStart
+                            if bodyBytes > maxBytes {
+                                fail(ResponseTooLargeError(cap: maxBytes, actual: bodyBytes))
+                                return
+                            }
                         }
                         let status = DoHFallbackClient.frameStatus(of: buf, method: method)
                         switch status {
@@ -1278,6 +1488,30 @@ final class DoHFallbackClient: @unchecked Sendable {
     private static func decodeHeaderBlock(_ data: Data) -> String {
         if let s = String(data: data, encoding: .utf8) { return s }
         return String(data: data, encoding: .isoLatin1) ?? ""
+    }
+
+    /// 头块里的 Content-Length（item 12 预判用）：逗号折叠后须全是
+    /// 非负 ASCII 十进制整数且全部相等（与 frameStatus 的 R7-8 同款校验）；
+    /// 非法/不等/缺失返回 nil（不判超限，等 frameStatus 按 malformed 处理，
+    /// 不在这里另造一个失败语义）。
+    private static func contentLengthIfPresent(in raw: Data, blockStart: Data.Index, sepRange: Range<Data.Index>) -> Int? {
+        let headStr = decodeHeaderBlock(raw[blockStart..<sepRange.lowerBound])
+        var lengths: [Int] = []
+        for line in headStr.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard k == "content-length" else { continue }
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            for part in v.split(separator: ",", omittingEmptySubsequences: false) {
+                let trimmed = part.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty,
+                      trimmed.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                      let n = Int(trimmed) else { return nil }
+                lengths.append(n)
+            }
+        }
+        guard let first = lengths.first, lengths.allSatisfy({ $0 == first }) else { return nil }
+        return first
     }
 
     /// 从 start 起跳过 1xx 中间响应头块，返回最终响应头块。
@@ -1448,6 +1682,586 @@ final class DoHFallbackClient: @unchecked Sendable {
         guard !s.isEmpty else { return false }
         let tchars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
         return s.unicodeScalars.allSatisfy { tchars.contains($0) }
+    }
+
+    /// driveConnection 的流式版（item 7②）：头一到就返回 (response, stream,
+    /// setCookieValues)，body 按帧喂给 stream，不攒整包。
+    /// 帧规则与 driveConnection 同款（HEAD/204/304 只有头；Content-Length
+    /// 精确字节数；chunked 到终结 0 块 + trailer（最多 32 行）；既无长度
+    /// 又非 chunked 才等 EOF）。截断的响应绝不当成功返回（半截分片下游
+    /// 播不了，不如直接报失败走重试/换线）。
+    /// 超时只覆盖“等头”阶段：头一到就取消超时计时器——body 的快慢由调用方
+    /// （代理层按段取消）与 AVPlayer 的读取超时管；一段 64MB 的 4K 分片在
+    /// 慢链路上本来就要流很久，拿等头的超时去卡 body 会误杀。
+    /// 取消：等头时外层 Task 取消 → 连接取消 + 头与流都以 CancellationError
+    /// 终结；头回来后，流的消费端停下（onTermination）→ 连接取消 → 泵停。
+    /// 背压：AsyncThrowingStream 无显式背压——生产者按 64KB receive 块
+    /// yield，消费端（代理层）每块都 await 发给 AVPlayer 再继续，天然拉取。
+    /// 失败时按 F4 包装：已收到最终响应头就记 responseStarted，外层不再换 IP。
+    private func driveConnectionStreamed(
+        endpoint: NWEndpoint,
+        params: NWParameters,
+        wireData: Data,
+        timeout: TimeInterval,
+        method: String,
+        maxBytes: Int? = nil,
+        url: URL
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>, setCookieValues: [String]) {
+        let queue = DispatchQueue(label: "com.liudehen.xiaoshipin.doh.stream.\(UUID().uuidString)")
+        let conn = NWConnection(to: endpoint, using: params)
+
+        /// 头信息（parseResponseHead 的返回值）：响应、Set-Cookie 原始行、
+        /// 帧规则、body 起点、声明长度。头等待与 body 泵共用。
+        typealias HeadInfo = (
+            response: HTTPURLResponse,
+            setCookieValues: [String],
+            isChunked: Bool,
+            isBodyless: Bool,
+            bodyStart: Data.Index,
+            declaredLength: Int?
+        )
+
+        /// 流式连接盒：头等待 + body 泵共用一个 buffer 与一把锁。
+        /// buffer 只攒到头 + 未成帧的 body 残片（pending，已成帧的块一 yield
+        /// 就从 pending 里删掉，不会随 body 增长）；体阶段新到的字节直接喂
+        /// 帧解析器，不再进 buffer（body 可能 64MB，buffer 不能跟着长）。
+        /// 锁用 NSRecursiveLock：feedBody 在锁内要调 finishStream（同一把
+        /// 锁），NSLock 会死锁。锁内只做非阻塞操作（yield/finish/cancel 都
+        /// 是异步唤醒，不回调回本盒），不跨 await。
+        final class StreamBox: @unchecked Sendable {
+            private let lock = NSRecursiveLock()
+            private var headCont: CheckedContinuation<HeadInfo, Error>?
+            private var pendingHead: Result<HeadInfo, Error>?
+            private var headResolved = false
+            private var done = false
+            var connection: NWConnection?
+            private var buffer = Data()
+            private var waitingTimer: DispatchWorkItem?
+            private var timeoutTimer: DispatchWorkItem?
+            private var responseStarted = false
+            private var head: HeadInfo?
+            private var streamCont: AsyncThrowingStream<Data, Error>.Continuation?
+            // chunked 帧状态（与 chunkedFrameStatus 同款走法，只是流式）：
+            // pending 是未成帧的 body 残片；chunkRemaining 为 nil 表示在等
+            // 尺寸行，否则是当前块还剩多少字节；chunkedDone 表示已见终结 0 块。
+            private var pending = Data()
+            private var chunkRemaining: Int?
+            private var chunkedDone = false
+            private var trailerLines = 0
+            // Content-Length 已交付字节数；bodyWireBytes 是头后收到的全部
+            // 线上字节数（item 12：与缓冲路的 buf 计数同款口径，含 chunk 帧头）。
+            private var delivered = 0
+            private var bodyWireBytes = 0
+
+            var isDone: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return done
+            }
+            var isHeadParsed: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return head != nil
+            }
+            func setHead(_ h: HeadInfo) {
+                lock.lock()
+                head = h
+                lock.unlock()
+            }
+            // -- 头等待（ConnBox 同款 pending 设计） --
+            func setHeadContinuation(_ c: CheckedContinuation<HeadInfo, Error>) {
+                lock.lock()
+                let result = pendingHead
+                if result == nil {
+                    headCont = c
+                }
+                lock.unlock()
+                if let result {
+                    c.resume(with: result)
+                }
+            }
+            func resolveHead(_ result: Result<HeadInfo, Error>) {
+                lock.lock()
+                guard !headResolved else { lock.unlock(); return }
+                headResolved = true
+                let c = headCont; headCont = nil
+                if c == nil {
+                    pendingHead = result
+                }
+                lock.unlock()
+                switch result {
+                case .success(let h): c?.resume(returning: h)
+                case .failure(let e): c?.resume(throwing: e)
+                }
+            }
+            /// 终结流（成功或失败）：只跑一次；取消连接 + 计时器、清 buffer，
+            /// 流 continuation 按结果终结。调用方（fail / feedBody / EOF）
+            /// 不必再单独取消连接。
+            func finishStream(_ result: Result<Void, Error>) {
+                lock.lock()
+                guard !done else { lock.unlock(); return }
+                done = true
+                let sc = streamCont; streamCont = nil
+                let cn = connection; connection = nil
+                let wt = waitingTimer; waitingTimer = nil
+                let tt = timeoutTimer; timeoutTimer = nil
+                buffer.removeAll()
+                pending.removeAll()
+                lock.unlock()
+                wt?.cancel()
+                tt?.cancel()
+                cn?.cancel()
+                switch result {
+                case .success: sc?.finish()
+                case .failure(let e): sc?.finish(throwing: e)
+                }
+            }
+            func setStreamContinuation(_ c: AsyncThrowingStream<Data, Error>.Continuation) {
+                lock.lock()
+                streamCont = c
+                lock.unlock()
+            }
+            func cancelConnection() {
+                lock.lock()
+                let cn = connection
+                lock.unlock()
+                cn?.cancel()
+            }
+            func appendData(_ data: Data) {
+                lock.lock()
+                // done 后迟到的 receive 回调不再往已清的 buffer 里写（R3-14 同款）。
+                guard !done else { lock.unlock(); return }
+                buffer.append(data)
+                lock.unlock()
+            }
+            func currentBuffer() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return buffer
+            }
+            func markResponseStarted() {
+                lock.lock()
+                responseStarted = true
+                lock.unlock()
+            }
+            var isResponseStarted: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return responseStarted
+            }
+            func setWaitingTimer(_ item: DispatchWorkItem?) {
+                lock.lock()
+                let old = waitingTimer
+                let isDone = done
+                if !isDone { waitingTimer = item }
+                lock.unlock()
+                old?.cancel()
+                if isDone { item?.cancel() }
+            }
+            func setTimeoutTimer(_ item: DispatchWorkItem?) {
+                lock.lock()
+                let old = timeoutTimer
+                let isDone = done
+                if !isDone { timeoutTimer = item }
+                lock.unlock()
+                old?.cancel()
+                if isDone { item?.cancel() }
+            }
+            /// 头到了：等头超时计时器作废（body 的快慢不再归它管）。
+            func cancelTimeoutTimer() {
+                lock.lock()
+                let tt = timeoutTimer; timeoutTimer = nil
+                lock.unlock()
+                tt?.cancel()
+            }
+            /// EOF 到达时帧是否已可按“等 EOF”收尾：只有无长度、非 chunked、
+            /// 非 bodyless 的响应才等 EOF；别的帧规则下 EOF 到达而帧未满 = 截断。
+            func finishEOFIfAwaitingEOF() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !done, let head = head else { return false }
+                guard !head.isChunked, head.declaredLength == nil, !head.isBodyless else { return false }
+                finishStream(.success(()))
+                return true
+            }
+            /// 把新到的 body 线上字节喂给帧解析器并向流里 yield 解码块。
+            /// 返回 true 表示帧已收完（流已 finish，receive 循环可停）。
+            /// 只在连接队列上调用（receive 回调串行）；yield/finish 在锁内
+            /// 是安全的——它们只是异步唤醒消费端，不回调回本盒。
+            func feedBody(_ bytes: Data, maxBytes: Int?) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !done, let head = head, let sc = streamCont else { return done }
+                // item 12：线上字节数（与缓冲路同款口径，含 chunk 帧头）。
+                bodyWireBytes += bytes.count
+                if let maxBytes, bodyWireBytes > maxBytes {
+                    finishStream(.failure(ResponseTooLargeError(cap: maxBytes, actual: bodyWireBytes)))
+                    return true
+                }
+                if head.isBodyless {
+                    finishStream(.success(()))
+                    return true
+                }
+                if head.isChunked {
+                    pending.append(bytes)
+                    return feedChunkedLocked(sc: sc)
+                }
+                if let declared = head.declaredLength {
+                    let remaining = declared - delivered
+                    let take = min(bytes.count, remaining)
+                    if take > 0 {
+                        sc.yield(Data(bytes[bytes.startIndex..<bytes.index(bytes.startIndex, offsetBy: take)]))
+                        delivered += take
+                    }
+                    if delivered >= declared {
+                        finishStream(.success(()))
+                        return true
+                    }
+                    return false
+                }
+                // 无长度：等 EOF，见多少发多少。
+                if !bytes.isEmpty { sc.yield(bytes) }
+                return false
+            }
+            /// chunked 流式解帧（锁内调用）：与 chunkedFrameStatus 同款走法——
+            /// 尺寸行（; 后扩展剥掉）→ 块体 → 块后 CRLF；0 块 → trailer
+            /// （最多 32 行）→ 空行终结。返回 true 表示已终结（成功或失败）。
+            private func feedChunkedLocked(sc: AsyncThrowingStream<Data, Error>.Continuation) -> Bool {
+                let crlf = Data("\r\n".utf8)
+                while !pending.isEmpty {
+                    if chunkedDone {
+                        // 已见 0 块，在等 trailer 的终结空行。
+                        guard let le = pending.range(of: crlf, in: pending.startIndex..<pending.endIndex) else { return false }
+                        if le.lowerBound == pending.startIndex {
+                            pending.removeSubrange(pending.startIndex..<le.upperBound)
+                            finishStream(.success(()))
+                            return true
+                        }
+                        trailerLines += 1
+                        guard trailerLines <= 32 else {
+                            finishStream(.failure(URLError(.cannotParseResponse)))
+                            return true
+                        }
+                        pending.removeSubrange(pending.startIndex..<le.upperBound)
+                        continue
+                    }
+                    if let remaining = chunkRemaining {
+                        // 在等当前块的剩余字节 + 块后 CRLF。
+                        let take = min(pending.count, remaining)
+                        if take > 0 {
+                            sc.yield(Data(pending[pending.startIndex..<pending.index(pending.startIndex, offsetBy: take)]))
+                            pending.removeSubrange(pending.startIndex..<pending.index(pending.startIndex, offsetBy: take))
+                            chunkRemaining = remaining - take
+                        }
+                        guard chunkRemaining == 0 else { return false }
+                        // 块体收齐，等块后 CRLF（2 字节）。
+                        guard pending.count >= 2 else { return false }
+                        guard pending[pending.startIndex..<pending.index(pending.startIndex, offsetBy: 2)] == crlf else {
+                            finishStream(.failure(URLError(.cannotParseResponse)))
+                            return true
+                        }
+                        pending.removeSubrange(pending.startIndex..<pending.index(pending.startIndex, offsetBy: 2))
+                        chunkRemaining = nil
+                        continue
+                    }
+                    // 在等尺寸行。
+                    guard let le = pending.range(of: crlf, in: pending.startIndex..<pending.endIndex) else { return false }
+                    let sizeStr = String(decoding: pending[pending.startIndex..<le.lowerBound], as: UTF8.self)
+                        .split(separator: ";").first.map(String.init)?
+                        .trimmingCharacters(in: .whitespaces) ?? ""
+                    guard let size = DoHFallbackClient.parseChunkSize(sizeStr) else {
+                        finishStream(.failure(URLError(.cannotParseResponse)))
+                        return true
+                    }
+                    pending.removeSubrange(pending.startIndex..<le.upperBound)
+                    if size == 0 {
+                        chunkedDone = true
+                        trailerLines = 0
+                        continue
+                    }
+                    chunkRemaining = size
+                }
+                return false
+            }
+        }
+
+        let box = StreamBox()
+        box.connection = conn
+        // 建流：build 闭包在 init 里同步执行，continuation 立即存进 box。
+        // 闭包只捕获 box（@unchecked Sendable）——不直接捕获 NWConnection
+        //（非 Sendable，Swift 6 下 @Sendable 闭包会拦）；消费端停下时经
+        // box.cancelConnection() 断连。
+        let stream = AsyncThrowingStream<Data, Error> { continuation in
+            continuation.onTermination = { _ in box.cancelConnection() }
+            box.setStreamContinuation(continuation)
+        }
+        // .waiting 有界宽限（与 driveConnection 同款）：死 IP 在 waiting 里
+        // 挂住时给 1.5s 恢复机会，超时仍 waiting 就按等待错误失败。
+        let waitingGraceSeconds: TimeInterval = min(1.5, max(0, timeout))
+
+        // 失败出口（F4）：取消原样抛；别的失败按是否已收到最终响应头包装，
+        // 外层（performStreamed 的 IP 循环）看到 responseStarted 就不再换 IP。
+        // 头与流同步终结（头失败时流永远不会交出去，不能悬着）。
+        let fail: (Error) -> Void = { error in
+            if error is CancellationError {
+                box.resolveHead(.failure(error))
+                box.finishStream(.failure(error))
+            } else {
+                let wrapped = DoHTransportFailure(underlying: error, responseStarted: box.isResponseStarted)
+                box.resolveHead(.failure(wrapped))
+                box.finishStream(.failure(wrapped))
+            }
+        }
+
+        let head = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HeadInfo, Error>) in
+                box.setHeadContinuation(cont)
+                if Task.isCancelled {
+                    box.resolveHead(.failure(CancellationError()))
+                    box.finishStream(.failure(CancellationError()))
+                    return
+                }
+                func receiveLoop() {
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                        if box.isDone { return }
+                        if !box.isHeadParsed {
+                            // 头阶段：攒进 buffer，直到头块齐全。
+                            if let data, !data.isEmpty {
+                                box.appendData(data)
+                            }
+                            let buf = box.currentBuffer()
+                            let skip = Self.skipInterimResponses(in: buf, from: buf.startIndex)
+                            switch skip {
+                            case .incomplete:
+                                if isComplete {
+                                    fail(URLError(.cannotParseResponse))
+                                    return
+                                }
+                                if let error {
+                                    fail(error)
+                                    return
+                                }
+                                receiveLoop()
+                                return
+                            case .malformed:
+                                box.markResponseStarted()
+                                fail(URLError(.cannotParseResponse))
+                                return
+                            case .finalBlock(let blockStart, let sepRange, let code):
+                                box.markResponseStarted()
+                                do {
+                                    let parsed = try Self.parseResponseHead(buf, blockStart: blockStart, sepRange: sepRange, code: code, method: method, url: url)
+                                    // item 12：Content-Length 预判（chunked 时
+                                    // 忽略声明长度，与 F29 一致；bodyless 不判）。
+                                    if let maxBytes, !parsed.isChunked, !parsed.isBodyless,
+                                       let declared = parsed.declaredLength, declared > maxBytes {
+                                        fail(ResponseTooLargeError(cap: maxBytes, actual: declared))
+                                        return
+                                    }
+                                    box.setHead(parsed)
+                                    // 头到了：等头超时作废（body 的快慢不再归它管）。
+                                    box.cancelTimeoutTimer()
+                                    let leftover = Data(buf[parsed.bodyStart...])
+                                    box.resolveHead(.success(parsed))
+                                    if parsed.isBodyless {
+                                        box.finishStream(.success(()))
+                                        return
+                                    }
+                                    if box.feedBody(leftover, maxBytes: maxBytes) {
+                                        return
+                                    }
+                                    if isComplete {
+                                        if box.finishEOFIfAwaitingEOF() { return }
+                                        fail(URLError(.cannotParseResponse))
+                                        return
+                                    }
+                                    if let error {
+                                        fail(error)
+                                        return
+                                    }
+                                    receiveLoop()
+                                } catch {
+                                    // 头解析失败 = 已收到响应头（F4 同款：外层不再换 IP）。
+                                    fail(error)
+                                    return
+                                }
+                            }
+                        } else {
+                            // 体阶段：新到的字节直接喂帧解析器，不再进 buffer
+                            // （body 可能 64MB，buffer 不能跟着长）。
+                            if let data, !data.isEmpty {
+                                if box.feedBody(data, maxBytes: maxBytes) {
+                                    return
+                                }
+                            }
+                            if isComplete {
+                                if box.finishEOFIfAwaitingEOF() { return }
+                                fail(URLError(.cannotParseResponse))
+                                return
+                            }
+                            if let error {
+                                fail(error)
+                                return
+                            }
+                            receiveLoop()
+                        }
+                    }
+                }
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        box.setWaitingTimer(nil)
+                        conn.send(content: wireData, completion: .contentProcessed { sendErr in
+                            if let sendErr {
+                                fail(sendErr)
+                                return
+                            }
+                            receiveLoop()
+                        })
+                    case .setup, .preparing:
+                        box.setWaitingTimer(nil)
+                    case .waiting(let waitError):
+                        let item = DispatchWorkItem {
+                            fail(waitError)
+                        }
+                        box.setWaitingTimer(item)
+                        queue.asyncAfter(deadline: .now() + waitingGraceSeconds, execute: item)
+                    case .failed(let err):
+                        fail(err)
+                    case .cancelled:
+                        box.resolveHead(.failure(CancellationError()))
+                        box.finishStream(.failure(CancellationError()))
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: queue)
+                // 总超时（只覆盖等头）：存进盒子，头到即取消、finish 时一起取消。
+                let timeoutItem = DispatchWorkItem {
+                    fail(URLError(.timedOut))
+                }
+                box.setTimeoutTimer(timeoutItem)
+                queue.asyncAfter(deadline: .now() + max(0, timeout), execute: timeoutItem)
+            }
+        } onCancel: {
+            box.resolveHead(.failure(CancellationError()))
+            box.finishStream(.failure(CancellationError()))
+        }
+        return (head.response, stream, head.setCookieValues)
+    }
+
+    /// 只解析响应头（流式路用）：与 parseHTTP11Response 的头走法一致——
+    /// 状态码、头字段、Set-Cookie 原始行（多值不丢）、Transfer-Encoding
+    /// 校验（F19）、Content-Length 校验（R7-8，chunked 时忽略，F29）、
+    /// HEAD/204/304 判 bodyless；不碰 body。
+    /// 抛 .cannotParseResponse = 头已收到但结构非法（F4：调用方按已收头包）。
+    private static func parseResponseHead(
+        _ raw: Data,
+        blockStart: Data.Index,
+        sepRange: Range<Data.Index>,
+        code: Int,
+        method: String,
+        url: URL
+    ) throws -> (response: HTTPURLResponse, setCookieValues: [String], isChunked: Bool, isBodyless: Bool, bodyStart: Data.Index, declaredLength: Int?) {
+        let isBodyless = method.uppercased() == "HEAD" || code == 204 || code == 304
+        let headStr = Self.decodeHeaderBlock(raw[blockStart..<sepRange.lowerBound])
+        let headerLines = headStr.components(separatedBy: "\r\n")
+        guard headerLines.first != nil else { throw URLError(.cannotParseResponse) }
+        var headerFields: [String: String] = [:]
+        var isChunked = false
+        var setCookieValues: [String] = []
+        var rawContentLengths: [String] = []
+        for line in headerLines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = line[..<colon].trimmingCharacters(in: .whitespaces)
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if k.lowercased() == "transfer-encoding", !isBodyless {
+                guard Self.transferEncodingIsChunked(String(v)) else {
+                    throw URLError(.cannotParseResponse)
+                }
+                isChunked = true
+            }
+            if k.lowercased() == "set-cookie" {
+                setCookieValues.append(String(v))
+            }
+            if k.lowercased() == "content-length" {
+                rawContentLengths.append(String(v))
+            }
+            headerFields[k] = v
+        }
+        // R7-8：非 chunked 才校验 Content-Length（chunked 时完全忽略，F29）；
+        // 头在但值非法/不等 → malformed，不在这里另造失败语义。
+        var declaredLength: Int? = nil
+        if !isChunked, !rawContentLengths.isEmpty {
+            guard let n = Self.contentLengthIfPresent(in: raw, blockStart: blockStart, sepRange: sepRange) else {
+                throw URLError(.cannotParseResponse)
+            }
+            declaredLength = n
+        }
+        guard let httpResp = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headerFields) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return (httpResp, setCookieValues, isChunked, isBodyless, sepRange.upperBound, declaredLength)
+    }
+
+    /// 流式取回的单跳内核（直连 IP）：与 fetchSingleHopCore 同款建连，
+    /// 但走 driveConnectionStreamed——头一到即回，不等 body。
+    /// 头阶段的失败已在 driveConnectionStreamed 内按 F4 包好
+    ///（DoHTransportFailure + responseStarted），这里不再重包；
+    /// body 阶段的失败走流本身，不以 throw 出现。
+    private func fetchSingleHopCoreStreamed(
+        url: URL,
+        host: String,
+        ip: String,
+        request: URLRequest,
+        timeout: TimeInterval,
+        maxBytes: Int? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>, remoteIP: String, setCookieValues: [String]) {
+        let portNum = UInt16(url.port ?? 443)
+        guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
+            throw URLError(.badURL)
+        }
+        let wireData = buildHTTP11Request(url: url, host: host, request: request)
+        let tlsOpts = makeTLSOptions(host: host)
+        let params = NWParameters(tls: tlsOpts, tcp: NWProtocolTCP.Options())
+        let (response, stream, setCookieValues) = try await driveConnectionStreamed(
+            endpoint: .hostPort(host: .init(ip), port: nwPort),
+            params: params,
+            wireData: wireData,
+            timeout: timeout,
+            method: request.httpMethod ?? "GET",
+            maxBytes: maxBytes,
+            url: url
+        )
+        return (response, stream, ip, setCookieValues)
+    }
+
+    /// 流式取回的单跳内核（经系统代理）：与 fetchSingleHopViaProxyCore
+    /// 同款建连，走 driveConnectionStreamed。F4 包装同上。
+    private func fetchSingleHopViaProxyCoreStreamed(
+        url: URL,
+        host: String,
+        proxy: ActiveSystemProxy,
+        request: URLRequest,
+        timeout: TimeInterval,
+        maxBytes: Int? = nil
+    ) async throws -> (response: HTTPURLResponse, stream: AsyncThrowingStream<Data, Error>, remoteIP: String, setCookieValues: [String]) {
+        let portNum = UInt16(url.port ?? 443)
+        guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
+            throw URLError(.badURL)
+        }
+        let wireData = buildHTTP11Request(url: url, host: host, request: request)
+        let params = makeHTTP11TLSParameters(sniHost: host, proxy: proxy)
+        let (response, stream, setCookieValues) = try await driveConnectionStreamed(
+            endpoint: .hostPort(host: .init(host), port: nwPort),
+            params: params,
+            wireData: wireData,
+            timeout: timeout,
+            method: request.httpMethod ?? "GET",
+            maxBytes: maxBytes,
+            url: url
+        )
+        return (response, stream, "", setCookieValues)
     }
 
     private func buildHTTP11Request(url: URL, host: String, request: URLRequest) -> Data {

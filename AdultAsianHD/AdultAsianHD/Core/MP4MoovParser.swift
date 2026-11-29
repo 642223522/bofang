@@ -1,0 +1,244 @@
+import Foundation
+
+/// MP4 moov 解析（item 14 首帧预取用）：从文件头字节里找出 moov box 的
+/// 位置，并从 moov 的 stbl 里算出第一个关键帧（sync sample）所在的
+/// 文件字节范围。纯函数、无网络、无状态；任何一步解析失败返回 nil，
+/// 调用方按“没有 moov 信息”处理（只预取文件头，不阻塞起播）。
+enum MP4MoovParser {
+
+    /// moov box 在文件里的 [offset, offset+size)。
+    /// head: 文件头一段字节（至少含 ftyp + moov 头；通常取前 64KB）。
+    /// moov 可能超出 head（大 moov）：只要 box 头在头里、尺寸合法就返回
+    /// 完整范围，调用方按需 Range 取完整 moov。
+    /// 返回 nil = 头里没找到 moov（moov 在文件尾、或头不够长、
+    /// 或 box 尺寸异常）——调用方只留头，不阻塞起播。
+    static func moovRange(in head: Data) -> Range<Int>? {
+        var offset = 0
+        while offset + 8 <= head.count {
+            var size = Int(u32(head, at: offset) ?? 0)
+            let type = boxType(head, at: offset)
+            var headerSize = 8
+            if size == 1 {
+                // 64 位 largesize。
+                guard let large = u64(head, at: offset + 8) else { return nil }
+                size = Int(large)
+                headerSize = 16
+            } else if size == 0 {
+                // box 到文件尾：moov 不可能在头里了。
+                return nil
+            }
+            if type == "moov" {
+                guard size >= headerSize else { return nil }
+                return offset..<(offset + size)
+            }
+            guard size >= headerSize else { return nil }
+            offset += size
+        }
+        return nil
+    }
+
+    /// moov box 内第一个关键帧样本的文件字节范围。
+    /// moov: moov box 的完整字节（含 box 头）。
+    /// 返回 nil = 解析失败（无视频轨/无 stbl/表损坏）——调用方只预取 moov，
+    /// 不阻塞起播。无 stss 的轨全是关键帧，取第 1 个样本。
+    static func firstKeyframeRange(in moov: Data) -> Range<Int>? {
+        // moov 不足 8 字节时 8..<moov.count 会 trap——先挡掉。
+        guard moov.count >= 8 else { return nil }
+        // moov → trak（视频轨）→ mdia → minf → stbl。
+        for trak in childBoxes(of: moov, range: 8..<moov.count, type: "trak") {
+            guard let mdia = childBoxes(of: moov, range: trak, type: "mdia").first else { continue }
+            guard isVideoTrack(moov, mdia: mdia) else { continue }
+            guard let minf = childBoxes(of: moov, range: mdia, type: "minf").first,
+                  let stbl = childBoxes(of: moov, range: minf, type: "stbl").first else { continue }
+            return firstKeyframeRange(in: moov, stbl: stbl)
+        }
+        return nil
+    }
+
+    // MARK: - stbl 解析
+
+    private static func firstKeyframeRange(in data: Data, stbl: Range<Int>) -> Range<Int>? {
+        let stss = childBoxes(of: data, range: stbl, type: "stss").first
+        let stsz = childBoxes(of: data, range: stbl, type: "stsz").first
+        let stsc = childBoxes(of: data, range: stbl, type: "stsc").first
+        let stco = childBoxes(of: data, range: stbl, type: "stco").first
+        let co64 = childBoxes(of: data, range: stbl, type: "co64").first
+        guard let stsz, let stsc else { return nil }
+        guard let chunkOffsets = chunkOffsets(in: data, stco: stco, co64: co64),
+              !chunkOffsets.isEmpty else { return nil }
+        // 首个关键帧样本号（1-based）：stss 首条；无 stss = 全是关键帧，取 1。
+        var firstKeySample = 1
+        if let stss {
+            guard let first = entryU32(in: data, range: stss, entryIndex: 0) else { return nil }
+            firstKeySample = Int(first)
+        }
+        guard firstKeySample >= 1 else { return nil }
+        // 样本尺寸表。
+        guard let sampleSizes = sampleSizes(in: data, stsz: stsz) else { return nil }
+        guard firstKeySample <= sampleSizes.count else { return nil }
+        // 样本 → chunk（stsc）。
+        guard let entries = sampleToChunkEntries(in: data, stsc: stsc),
+              !entries.isEmpty else { return nil }
+        var sampleCursor = 1 // 当前 entry 覆盖的首个样本号
+        for i in entries.indices {
+            let entry = entries[i]
+            let nextFirst = (i + 1 < entries.count) ? entries[i + 1].firstChunk : chunkOffsets.count + 1
+            let chunkCount = nextFirst - entry.firstChunk
+            guard chunkCount > 0, entry.samplesPerChunk > 0 else { return nil }
+            let samplesInEntry = chunkCount * entry.samplesPerChunk
+            if firstKeySample < sampleCursor + samplesInEntry {
+                let offsetInEntry = firstKeySample - sampleCursor
+                let chunkIndex = entry.firstChunk + offsetInEntry / entry.samplesPerChunk
+                let sampleIndexInChunk = offsetInEntry % entry.samplesPerChunk
+                guard chunkIndex >= 1, chunkIndex <= chunkOffsets.count else { return nil }
+                // 该 chunk 的首个样本号。
+                let firstSampleOfChunk = sampleCursor + (chunkIndex - entry.firstChunk) * entry.samplesPerChunk
+                guard firstSampleOfChunk >= 1,
+                      firstSampleOfChunk + sampleIndexInChunk <= sampleSizes.count else { return nil }
+                var sampleOffset = chunkOffsets[chunkIndex - 1]
+                for s in 0..<sampleIndexInChunk {
+                    sampleOffset += sampleSizes[firstSampleOfChunk - 1 + s]
+                }
+                let sampleSize = sampleSizes[firstKeySample - 1]
+                guard sampleSize > 0 else { return nil }
+                return sampleOffset..<(sampleOffset + sampleSize)
+            }
+            sampleCursor += samplesInEntry
+        }
+        return nil
+    }
+
+    /// 该 trak 是不是视频轨：mdia 下 hdlr 的 handler_type == "vide"。
+    /// hdlr 缺失时认这条轨（极少数 muxer 省 hdlr；stbl 解析失败会再挡一次）。
+    private static func isVideoTrack(_ data: Data, mdia: Range<Int>) -> Bool {
+        guard let hdlr = childBoxes(of: data, range: mdia, type: "hdlr").first else { return true }
+        // hdlr body：version/flags(4) + pre_defined(4) + handler_type(4)。
+        guard hdlr.count >= 12 else { return false }
+        let handler = String(bytes: data[(hdlr.lowerBound + 8)..<(hdlr.lowerBound + 12)], encoding: .ascii) ?? ""
+        return handler == "vide"
+    }
+
+    /// stsz 样本尺寸表（定长时全表同值；变长时逐项读）。
+    /// 样本数上限 200 万——超了按损坏处理（不为损坏文件分配巨表）。
+    private static func sampleSizes(in data: Data, stsz: Range<Int>) -> [Int]? {
+        guard stsz.count >= 12,
+              let fixed = u32(data, at: stsz.lowerBound + 4),
+              let count = u32(data, at: stsz.lowerBound + 8),
+              count > 0, count <= 2_000_000 else { return nil }
+        if fixed != 0 { return Array(repeating: Int(fixed), count: Int(count)) }
+        guard stsz.count >= 12 + Int(count) * 4 else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(Int(count))
+        for i in 0..<Int(count) {
+            guard let size = u32(data, at: stsz.lowerBound + 12 + i * 4) else { return nil }
+            out.append(Int(size))
+        }
+        return out
+    }
+
+    /// chunk 偏移表：stco（32 位）或 co64（64 位），有其一即可。
+    private static func chunkOffsets(in data: Data, stco: Range<Int>?, co64: Range<Int>?) -> [Int]? {
+        if let stco {
+            guard stco.count >= 8,
+                  let count = u32(data, at: stco.lowerBound + 4),
+                  count > 0, stco.count >= 8 + Int(count) * 4 else { return nil }
+            var out: [Int] = []
+            out.reserveCapacity(Int(count))
+            for i in 0..<Int(count) {
+                guard let offset = u32(data, at: stco.lowerBound + 8 + i * 4) else { return nil }
+                out.append(Int(offset))
+            }
+            return out
+        }
+        guard let co64,
+              co64.count >= 8,
+              let count = u32(data, at: co64.lowerBound + 4),
+              count > 0, co64.count >= 8 + Int(count) * 8 else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(Int(count))
+        for i in 0..<Int(count) {
+            guard let offset = u64(data, at: co64.lowerBound + 8 + i * 8) else { return nil }
+            out.append(Int(offset))
+        }
+        return out
+    }
+
+    /// stsc 样本→chunk 表：每项（first_chunk, samples_per_chunk, sample_description_index）。
+    private static func sampleToChunkEntries(in data: Data, stsc: Range<Int>) -> [(firstChunk: Int, samplesPerChunk: Int)]? {
+        guard stsc.count >= 8,
+              let count = u32(data, at: stsc.lowerBound + 4),
+              count > 0, stsc.count >= 8 + Int(count) * 12 else { return nil }
+        var out: [(firstChunk: Int, samplesPerChunk: Int)] = []
+        out.reserveCapacity(Int(count))
+        for i in 0..<Int(count) {
+            let base = stsc.lowerBound + 8 + i * 12
+            guard let firstChunk = u32(data, at: base),
+                  let samplesPerChunk = u32(data, at: base + 4) else { return nil }
+            out.append((Int(firstChunk), Int(samplesPerChunk)))
+        }
+        return out
+    }
+
+    /// version/flags(4) + entry_count(4) + 定长条目表的第 entryIndex 项（4 字节）。
+    private static func entryU32(in data: Data, range: Range<Int>, entryIndex: Int) -> UInt32? {
+        guard range.count >= 8,
+              let count = u32(data, at: range.lowerBound + 4),
+              entryIndex >= 0, entryIndex < Int(count) else { return nil }
+        return u32(data, at: range.lowerBound + 8 + entryIndex * 4)
+    }
+
+    // MARK: - box 遍历与读写
+
+    /// 某范围内的直接子 box（返回 body 范围，不含 8/16 字节头；type 为 nil 时全返）。
+    /// 尺寸异常/越界时停住（返回已扫到的），不 trap。
+    private static func childBoxes(of data: Data, range: Range<Int>, type: String? = nil) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var offset = range.lowerBound
+        while offset + 8 <= range.upperBound, offset + 8 <= data.count {
+            var size = Int(u32(data, at: offset) ?? 0)
+            var headerSize = 8
+            if size == 1 {
+                guard let large = u64(data, at: offset + 8),
+                      offset + 16 <= range.upperBound else { break }
+                size = Int(large)
+                headerSize = 16
+            } else if size == 0 {
+                // box 到父范围尾。
+                size = range.upperBound - offset
+            }
+            guard size >= headerSize,
+                  offset + size <= data.count,
+                  offset + size <= range.upperBound else { break }
+            let t = boxType(data, at: offset)
+            if type == nil || t == type {
+                out.append((offset + headerSize)..<(offset + size))
+            }
+            offset += size
+        }
+        return out
+    }
+
+    private static func boxType(_ data: Data, at offset: Int) -> String {
+        guard offset + 8 <= data.count else { return "" }
+        return String(bytes: data[(offset + 4)..<(offset + 8)], encoding: .ascii) ?? ""
+    }
+
+    /// 大端读 4 字节（手动拼字节，不依赖对齐；越界返回 nil）。
+    private static func u32(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset >= 0, offset + 4 <= data.count else { return nil }
+        return (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    /// 大端读 8 字节（手动拼字节，不依赖对齐；越界返回 nil）。
+    private static func u64(_ data: Data, at offset: Int) -> UInt64? {
+        guard offset >= 0, offset + 8 <= data.count else { return nil }
+        var value: UInt64 = 0
+        for i in 0..<8 {
+            value = (value << 8) | UInt64(data[offset + i])
+        }
+        return value
+    }
+}
