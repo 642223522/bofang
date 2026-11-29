@@ -2363,15 +2363,23 @@ private final class EmbedWatchdog {
     }
 
     /// 每轮探针喂一次快照；返回失败原因（nil = 还活着）。只报一次。
+    /// skipSlotKey：跳过点击发生时的 slot（F34）——12 秒 handoff 预算只认
+    /// 与当前 slotKey 一致的时间戳。
     func ingest(phase: String, pageLoaded: Bool, hasVideo: Bool,
                 adStallMs: Double, slotKey: String, skipClickedAtMs: Double,
+                skipSlotKey: String,
                 now: Date = Date()) -> String? {
         guard !failed else { return nil }
+        // F33：单条广告 45 秒 cap 的起点——旧代码只在 slotKey 变时重置，
+        // 广告 → handoff → 同一条广告（同 key）重进时沿用第一次进广告的
+        // 时间，cap 当场就到。改成：刚进广告（phase 从非 ad 变成 ad）
+        // 或 slotKey 变了，都重置。
+        let previousPhase = self.phase
         if phase != self.phase {
             self.phase = phase
             self.phaseEnteredAt = now
         }
-        if slotKey != self.slotKey {
+        if slotKey != self.slotKey || (phase == "ad" && previousPhase != "ad") {
             self.slotKey = slotKey
             self.slotEnteredAt = now
         }
@@ -2421,7 +2429,10 @@ private final class EmbedWatchdog {
         case "handoff":
             idleSince = nil
             // 自己点过跳过：从点击起 12 秒；否则从进入 handoff 起 20 秒。
-            if skipClickedAtMs > 0 {
+            // F34：12 秒预算只认“本次 slot 点过的”时间戳——旧代码用裸
+            // 时间戳，上一条 slot 的点击会把 12 秒预算送给下一条 slot。
+            // 只有时间戳的 slotKey 与当前 slotKey 一致才用 12 秒，否则 20 秒。
+            if skipClickedAtMs > 0, skipSlotKey == slotKey, !slotKey.isEmpty {
                 let clickedAt = Date(timeIntervalSince1970: skipClickedAtMs / 1000)
                 if now.timeIntervalSince(clickedAt) >= 12 {
                     failed = true
@@ -2563,6 +2574,13 @@ final class EmbedProbeState: ObservableObject {
         }
     }
 
+    /// F36：内容进程被杀、重载一次后调用——看门狗从重载那一刻重新计时，
+    /// 不然 150 秒 backstop 里有一半是进程死之前耗掉的。只重置看门狗，
+    /// 不动 challenge/loadStartedAt 等其它状态（重载后探针继续跑）。
+    func resetEmbedWatchdog() {
+        embedWatchdog = EmbedWatchdog(beganAt: Date())
+    }
+
     /// 停探针：切线路/切视频时必须把整套状态清干净再重新开始，
     /// 不然 Line B 会沿用 Line A 的 challengeReloaded/challengeSince/hasVideo，
     /// CF 兜底逻辑直接跳过（Line B 的挑战永远不触发）。
@@ -2652,7 +2670,7 @@ final class EmbedProbeState: ObservableObject {
               } catch(e){}
               // 持久态（跨 0.5 秒轮询）：进度时间戳、启动证据、踢活计数、正片开播锁存。
               var S = window.__vidSnapProbe;
-              if (!S) { S = window.__vidSnapProbe = {adLast: 0, adProgAt: 0, cLast: 0, cProgAt: 0, contentStarted: false, layerOffAt: 0, adSeen: false, clicks: 0, lastClick: 0, didLastResort: false, lastResortAt: 0, startUnc: false, layerWasActive: false}; S.adProgAt = Date.now(); }
+              if (!S) { S = window.__vidSnapProbe = {adLast: 0, adProgAt: 0, cLast: 0, cProgAt: 0, contentStarted: false, cStartAt: 0, layerOffAt: 0, adSeen: false, clicks: 0, lastClick: 0, didLastResort: false, lastResortAt: 0, startUnc: false, layerWasActive: false}; S.adProgAt = Date.now(); }
               var now = Date.now();
               var adCur = (ad && isFinite(ad.currentTime)) ? ad.currentTime : null;
               var cCur = (c && isFinite(c.currentTime)) ? c.currentTime : null;
@@ -2662,7 +2680,25 @@ final class EmbedProbeState: ObservableObject {
               S.layerWasActive = layer;
               if (ad && adCur !== null && Math.abs(adCur - S.adLast) > 0.05) { S.adLast = adCur; S.adProgAt = now; }
               if (c && cCur !== null && Math.abs(cCur - S.cLast) > 0.05) { S.cLast = cCur; S.cProgAt = now; }
-              if (cCur !== null && cCur > 0.3) S.contentStarted = true;
+              // F37：正片开播锁存要“持续推进 3 秒”，不是单次采样 >0.3——
+              // 一次 >0.3 可能是卡住的一帧，锁存后看门狗立刻停手、正片冻住
+              // 也没人管。cStartAt 是首次过 0.3 的时刻；1.5 秒没推进就重计；
+              // 满 3 秒持续推进才锁存。锁存后 5 秒不动且没暂停就解锁回落
+              // （phase 回到 handoff，看门狗重新接管）。
+              if (c && cCur !== null && cCur > 0.3 && !c.paused) {
+                if (!S.contentStarted) {
+                  if ((now - S.cProgAt) >= 1500) { S.cStartAt = 0; }
+                  else {
+                    if (!S.cStartAt) S.cStartAt = now;
+                    if (now - S.cStartAt >= 3000) S.contentStarted = true;
+                  }
+                }
+              } else if (!S.contentStarted) {
+                S.cStartAt = 0;
+              }
+              if (S.contentStarted && c && !c.paused && (now - S.cProgAt) >= 5000) {
+                S.contentStarted = false; S.cStartAt = 0;
+              }
               var contentPlaying = !!c && !c.paused && cCur !== null && cCur > 0.3 && (now - S.cProgAt) < 1500;
               // 启动证据（任一即算）：用户真点过 #plStart（hook 的捕获监听，
               // isTrusted 才算——合成点击不算）/ 广告层亮了 / 广告或正片时间
@@ -2681,7 +2717,11 @@ final class EmbedProbeState: ObservableObject {
                   var vis = !!st && st.getClientRects().length > 0;
                   if (vis && S.clicks < 3 && now - S.lastClick > 1500) {
                     S.clicks++; S.lastClick = now; st.click();
-                  } else if (S.clicks >= 3 && !S.didLastResort && c && c.paused) {
+                  } else if (S.clicks >= 3 && !S.didLastResort && c && c.paused && !layer) {
+                    // F38：最后手段 c.play() 只在广告层不亮时才发——层亮着
+                    // 说明广告还没播完，直接 play 正片会跳过广告。结构上这
+                    // 里本就到不了层亮的情况（外层 !started 已含 layer），
+                    // 这是纵深防御；层亮时不管，交给看门狗的广告 cap。
                     S.didLastResort = true; S.lastResortAt = now;
                     var r = c.play(); if (r && r.catch) r.catch(function(){});
                   } else if (S.didLastResort && now - S.lastResortAt > 5000) {
@@ -2706,8 +2746,14 @@ final class EmbedProbeState: ObservableObject {
               else if (layer && ad) primary = ad;
               else if (c) primary = c;
               else primary = v;
-              var skipClickedAt = 0;
-              try { skipClickedAt = window.__vidSnapSkipClickedAt || 0; } catch(e){}
+              // F34：跳过记录是 {slotKey, clickedAt}——只认本次 slot 点过的
+              // 时间戳（看门狗的 12 秒 handoff 预算只认 slotKey 一致的记录）；
+              // 旧的裸时间戳（只有时间、没有 slot）会串 slot。
+              var skipClickedAt = 0; var skipSlotKey = '';
+              try {
+                var rec = window.__vidSnapSkip;
+                if (rec && rec.at) { skipClickedAt = rec.at; skipSlotKey = rec.key || ''; }
+              } catch(e){}
               var slotKey = '';
               try {
                 var lab = ''; var le = document.getElementById('plLabel'); if (le) lab = (le.textContent || '').trim();
@@ -2719,7 +2765,7 @@ final class EmbedProbeState: ObservableObject {
                 cCur: cCur, cPaused: c ? !!c.paused : true,
                 cDur: (c && isFinite(c.duration)) ? c.duration : 0,
                 cReady: c ? c.readyState : 0, cErr: (c && c.error) ? c.error.code : 0,
-                skipReady: false, skipClickedAt: skipClickedAt, startUnc: !!S.startUnc,
+                skipReady: false, skipClickedAt: skipClickedAt, skipSlotKey: skipSlotKey, startUnc: !!S.startUnc,
                 slotKey: slotKey, adStallMs: now - S.adProgAt,
                 cStallMs: S.cProgAt ? now - S.cProgAt : 0};
               try { var sk = document.getElementById('plSkip'); if (sk) snap.skipReady = sk.classList.contains('ready'); } catch(e){}
@@ -2760,6 +2806,15 @@ final class EmbedProbeState: ObservableObject {
             // cf-mitigated: challenge 时导航代理已记 headerChallengeSeenAt，
             // JS 信号还没跑出来之前也算挑战在跑。
             let jsCF = (json["cf"] as? Bool) ?? false
+            // F35：响应头挑战信号过期——旧代码只在有 video 时清它；
+            // 挑战页 8–10 秒刷新一次，每次刷新都会重新触发响应头信号，
+            // 20 秒没刷新、JS 也没挑战信号、video 也没出来，说明挑战已
+            // 结束（或页面已不在挑战态），再留着会让 challengeRunning
+            // 永远 true（“正在验证…”不灭）。清掉后走正常加载超时。
+            if !jsCF, let seenAt = self.headerChallengeSeenAt,
+               Date().timeIntervalSince(seenAt) >= 20 {
+                self.headerChallengeSeenAt = nil
+            }
             let cfRunning = jsCF || self.headerChallengeSeenAt != nil
             if cfRunning && !self.hasVideo {
                 if self.challengeSince == nil { self.challengeSince = Date() }
@@ -2842,14 +2897,22 @@ final class EmbedProbeState: ObservableObject {
             if self.prerollAdEnabled {
                 let phase = (json["phase"] as? String) ?? "idle"
                 self.vidSnapPhase = phase
-                self.adPlaying = (phase == "ad")
+                // F40：adPlaying 是“广告媒体在推进”，不是“广告层可见”——
+                // phase == "ad" 只说明层亮着；层亮但广告时间 3 秒不动是卡住，
+                // 不是在播。底条/全屏的“广告在播”态只认推进中的广告。
+                // phase 本身仍按层可见报给看门狗（不动），只改 adPlaying。
+                let adMediaAdvancing = !(json["adPaused"] as? Bool ?? true)
+                    && ((json["adStallMs"] as? Double) ?? 0) < 3000
+                self.adPlaying = (phase == "ad") && adMediaAdvancing
                 self.embedStartUnconfirmed = (json["startUnc"] as? Bool) ?? false
                 let adStallMs = (json["adStallMs"] as? Double) ?? 0
                 let slotKey = (json["slotKey"] as? String) ?? ""
                 let skipClickedAtMs = (json["skipClickedAt"] as? Double) ?? 0
+                let skipSlotKey = (json["skipSlotKey"] as? String) ?? ""
                 if let reason = self.embedWatchdog?.ingest(
                     phase: phase, pageLoaded: self.pageLoaded, hasVideo: self.hasVideo,
-                    adStallMs: adStallMs, slotKey: slotKey, skipClickedAtMs: skipClickedAtMs
+                    adStallMs: adStallMs, slotKey: slotKey, skipClickedAtMs: skipClickedAtMs,
+                    skipSlotKey: skipSlotKey
                 ) {
                     self.failEmbed(reason)
                 }
@@ -3235,14 +3298,30 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
                   var r = skip.getBoundingClientRect();
                   if (r.width <= 0 || r.height <= 0) return;
                   var key = slotKey();
+                  // F34：新 slot 先清旧记录（旧 slot 的点击时间戳不带到新 slot）。
+                  if (window.__vidSnapSkip && window.__vidSnapSkip.key !== key) window.__vidSnapSkip = null;
                   if (skippedKey === key) return;
                   skippedKey = key;
-                  window.__vidSnapSkipClickedAt = Date.now();
+                  // F39：一 slot 只点一次——2.5 秒后复核，只在广告时间纹丝
+                  // 不动（第一次点击完全没起作用）且 slot 未变、ready 还在
+                  // 时才补点；广告时间在走说明第一次点击已生效，绝不补点
+                  // （补点会让 skip handler 双发、多跳一条广告）。
+                  var clickAdTime = null;
                   setTimeout(function(){
-                    try { skip.click(); } catch(e){}
+                    try {
+                      var a = document.getElementById('plMedia');
+                      clickAdTime = (a && isFinite(a.currentTime)) ? a.currentTime : null;
+                      // F34：记录在真正点下去的那一刻写（不是决定要点的时候），
+                      // 带上本次 slot 的 key。
+                      window.__vidSnapSkip = { key: key, at: Date.now() };
+                      skip.click();
+                    } catch(e){}
                     setTimeout(function(){
                       try {
-                        if (skippedKey === key && skip.classList.contains('ready') && scr.classList.contains('active')) {
+                        var a2 = document.getElementById('plMedia');
+                        var adNow = (a2 && isFinite(a2.currentTime)) ? a2.currentTime : null;
+                        var adStuck = clickAdTime !== null && adNow !== null && Math.abs(adNow - clickAdTime) < 0.05;
+                        if (adStuck && slotKey() === key && skip.classList.contains('ready') && scr.classList.contains('active')) {
                           ['pointerdown', 'pointerup'].forEach(function(t){ skip.dispatchEvent(new PointerEvent(t, {bubbles: true})); });
                           skip.dispatchEvent(new MouseEvent('click', {bubbles: true}));
                         }
@@ -3264,7 +3343,12 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
                     var mo2 = new MutationObserver(function(){
                       try {
                         var nowActive = scr.classList.contains('active');
-                        if (nowActive && !layerWasActive) window.__vidSnapPodGen = (window.__vidSnapPodGen || 0) + 1;
+                        if (nowActive && !layerWasActive) {
+                          window.__vidSnapPodGen = (window.__vidSnapPodGen || 0) + 1;
+                          // F34：新广告槽亮起，旧 slot 的跳过记录清零——
+                          // 12 秒 handoff 预算只认本次 slot 的点击。
+                          window.__vidSnapSkip = null;
+                        }
                         layerWasActive = nowActive;
                       } catch(e){}
                     });
@@ -3276,7 +3360,7 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
               else armObservers();
               trySkip();
             })();
-            """, injectionTime: .atDocumentStart, forMainFrameOnly: false, contentWorld: .page)
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
         config.userContentController.addUserScript(vidSnapScript)
 
         // 在屏铁律：解流/过墙用的 WebView 必须全尺寸在屏——四边约束铺满父视图，
@@ -3541,6 +3625,9 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
             totalMs: 0
         )
         NetworkDiagnostics.record(event)
+        // F36：重载后看门狗重新计时（150 秒 backstop 从重载起算，不含
+        // 进程死之前的时间）；JS 探针态随重载自然重建，只重置 Swift 这侧。
+        probe.resetEmbedWatchdog()
         webView.reload()
     }
 

@@ -86,6 +86,15 @@ final class CustomPlayerController: ObservableObject {
     private var lastGeneration: UUID?
     /// 切线时要恢复的进度（同 generation 才有值）。
     private var pendingResumeAt: CMTime?
+    /// pendingResumeAt 是不是模块声明的正片起点（跳片头）：是才在
+    /// handleItemStatus 里做“skip ≥ 总时长 → 从 0:00 播”的守卫；
+    /// 续播/切线/拖动的目标不走这条。随 pendingResumeAt 同生同灭。
+    private var pendingResumeIsContentStart = false
+    /// 403/401 重铸专用续播点（§0 窄门控）：只有 handleItemFailure 在
+    /// 403/401 时置（同会话同代内有效）；load() 消费一次即清；新会话
+    /// 时清。通用 load 路径只对 .readyToPlay 的前项续播，.failed 的
+    /// 前项没有它一律不续播。
+    private var recastResumeAt: CMTime?
     private var didMarkPlayingURL: URL?
     private var didMarkFailedURL: URL?
     private var currentItem: AVPlayerItem?
@@ -328,28 +337,55 @@ final class CustomPlayerController: ObservableObject {
             didMarkFailedURL = nil
         }
         // 新片/新一集（generation 变了）从 0:00 起；同片切线保当前进度。
-        // 失败的 item 也算：播中 403 后切线/重铸时，失败位置就是续播点
-        //（.failed 的 item 时间冻在失败点；currentTime 仍有效，>1 秒才认；
-        // 播单尚未就绪的 .unknown 此时 currentTime 是 0，自然被滤掉）。
-        // round #37 第 5 项 A 档：重铸回来的新线靠这里 seek 回失败前位置续播。
+        // §0 窄门控（2026-11-29 20:44，用户定）：通用路径只对 .readyToPlay
+        // 的前项续播；.failed 的前项只认 recastResumeAt——那是 403/401
+        // 重铸专用的显式标志（handleItemFailure 在 403/401 时置，同会话
+        // 同代内有效，消费一次即清；前项已被 unloadCurrentItem 拆掉时
+        // 也凭它续播）；没有它，失败后新线从 0:00 起。旧的
+        // item.status != .unknown 放宽已收掉（它连 .failed 的非 403
+        // 失败也续播，分不清重铸恢复和普通失败）。
         let generation = viewModel.playGeneration
         let isNewSession = generation != lastGeneration
         lastGeneration = generation
+        if isNewSession {
+            // 新会话：重铸标志作废（不是同一部片/同一集的失败恢复）。
+            recastResumeAt = nil
+        }
         var resumeAt: CMTime? = nil
-        if !isNewSession, let item = player.currentItem, item.status != .unknown {
-            let t = player.currentTime()
-            if t.seconds.isFinite && t.seconds > 1 {
-                resumeAt = t
+        var resumeIsContentStart = false
+        if !isNewSession {
+            if let item = player.currentItem, item.status == .readyToPlay {
+                let t = player.currentTime()
+                if t.seconds.isFinite && t.seconds > 1 {
+                    resumeAt = t
+                }
+            } else if let recast = recastResumeAt {
+                // 403/401 重铸恢复：失败点就是续播点（currentTime 冻在失败点；
+                // 前项已被拆掉时也一样，标志里存的就是失败点）。
+                resumeAt = recast
             }
         }
-        // item 18 方案 A（MissAV 片头跳过）：新会话 + 无续播点时，当前线声明了
-        // 正片起点就起播后 seek 一次到起点（走 replaceItem → pendingResumeAt
-        // 的精确 seek 路径；seek 失败时 finishSeek(false) 恢复意图、从当前
-        // 位置播，即静默回落到 0:00）。resumeAt 已有时（同片切线/失败恢复）
-        // 不抢——失败前位置通常已过片头，续播优先。
+        // 消费一次即清（无论这次用没用上——同代内只认一次重铸续播）。
+        recastResumeAt = nil
+        // item 18 方案 A（MissAV 片头跳过）——§0 评估（2026-11-29 20:44，
+        // 用户定“有更好就改”，三候选比过）：
+        // (1) 现状（pendingResumeAt 精确 seek）就是最优：replaceItem
+        // 在 resumeAt == nil 时才 play()，有 resumeAt 时等 readyToPlay
+        // 后先 seek 再 play，0:00 的帧从不呈现——(2)“起播前定位”在
+        // AVFoundation 里没有独立的初始位置 API，起播前 seek 就是这条
+        // 路，两者是同一回事，不是两种实现；(3) 改名 contentStartSeconds
+        // 要改 Models.swift（字段）+ Playback.swift（skipToSecondsForCurrentLine）
+        // + WidgetHost.swift（解析）+ missav 模块，不在本轮文件内——
+        // 合同收窄的部分已在这里落地：≥1 秒（skip > 1）、仅新会话
+        // （isNewSession）、恢复/续播绝不用（resumeAt == nil 时才取），
+        // 小于总时长由 handleItemStatus 的内容起点守卫在 seek 时核对
+        // （skip ≥ duration 时从 0:00 播，不夹到尾部半秒）。
+        // seek 失败时 finishSeek(false) 恢复意图、从当前位置播，即静默回落到 0:00。
+        // resumeAt 已有时（同片切线/失败恢复）不抢——失败前位置通常已过片头，续播优先。
         if resumeAt == nil, isNewSession,
            let skip = viewModel.skipToSecondsForCurrentLine, skip > 1 {
             resumeAt = CMTime(seconds: skip, preferredTimescale: 600)
+            resumeIsContentStart = true
         }
         shouldPlay = true
         lastURL = url
@@ -357,7 +393,7 @@ final class CustomPlayerController: ObservableObject {
         lastEngine = engine
         refreshQualityOptions()
         let loader = engine == .nativeIntercepted ? viewModel.resourceLoader : nil
-        replaceItem(url, headers: effectiveHeaders, resumeAt: resumeAt, resourceLoader: loader)
+        replaceItem(url, headers: effectiveHeaders, resumeAt: resumeAt, resourceLoader: loader, resumeIsContentStart: resumeIsContentStart)
     }
 
     /// 拆掉当前 AVPlayerItem（引擎切走时调）：清掉 URL/头/引擎记忆，
@@ -390,7 +426,7 @@ final class CustomPlayerController: ObservableObject {
     /// pornjav 的 native 线完全不受影响。拦截器接手后 headers 参数不再经
     /// AVURLAssetHTTPHeaderFieldsKey 传（只作用于建 asset 那一次调用，管不到子请求），
     /// 头由拦截器给每个子请求带。
-    private func replaceItem(_ url: URL?, headers: [String: String]?, resumeAt: CMTime?, resourceLoader: HLSResourceLoader? = nil, preserveSeekRecovery: Bool = false, reuseAsset: AVAsset? = nil) {
+    private func replaceItem(_ url: URL?, headers: [String: String]?, resumeAt: CMTime?, resourceLoader: HLSResourceLoader? = nil, preserveSeekRecovery: Bool = false, reuseAsset: AVAsset? = nil, resumeIsContentStart: Bool = false) {
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         loadedRangesObservation?.invalidate()
@@ -421,6 +457,7 @@ final class CustomPlayerController: ObservableObject {
         didMarkPlayingURL = nil
         didMarkFailedURL = nil
         pendingResumeAt = resumeAt
+        pendingResumeIsContentStart = resumeIsContentStart && resumeAt != nil
         isLoading = url != nil
         guard let url else {
             currentItem = nil
@@ -526,6 +563,18 @@ final class CustomPlayerController: ObservableObject {
             // 新片/新一集（resumeAt == nil）恒从 0:00 起播，不做自动续播。
             if let resumeAt = pendingResumeAt {
                 pendingResumeAt = nil
+                // §0 内容起点守卫（跳片头）：skip ≥ 总时长时不 seek——
+                // clampToSeekable 会把它夹到 duration−0.5 秒，只播最后半秒
+                // 就片尾；直接从 0:00 播更好（短片的片头比正片还长时）。
+                // 只有模块声明的正片起点（contentStart）走这条；续播/切线
+                // 的 resumeAt 不受影响（那是用户已看到的位置）。
+                let isContentStart = pendingResumeIsContentStart
+                pendingResumeIsContentStart = false
+                if isContentStart, item.duration.seconds.isFinite,
+                   resumeAt.seconds >= item.duration.seconds {
+                    if shouldPlay { player.play() }
+                    return
+                }
                 let recoveryAttempt = pendingSeekRecoveryAttempt
                 pendingSeekRecoveryAttempt = nil
                 if resumeAt.seconds > 1 || recoveryAttempt != nil {
@@ -668,10 +717,25 @@ final class CustomPlayerController: ObservableObject {
         noProgressWatchdogTask = Task { [weak self] in
             var lastBuffered: Double?
             var lastTime: Double?
+            var lastAccessBytes: Int64?
             var stalledSince: Date?
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self, !Task.isCancelled else { break }
+                // 传输层字节（accessLog 累计 numberOfBytesTransferred）：
+                // 播单/key/别处分片落袋时涨，缓冲末端不动时也能证明网络还活着。
+                let accessBytes = self.currentItem?.accessLog()?.events.reduce(into: Int64(0)) { $0 += $1.numberOfBytesTransferred } ?? 0
+                // F32：切后台时停表——后台时间不计入 20 秒（播放器切后台会
+                // 暂停，时间/缓冲本来就冻着；不停表等于拿后台时间判死刑）。
+                // 基线也一起刷新，回来后从新基线重新计时，不拿后台的旧值
+                // 当“冻结”证据。
+                if UIApplication.shared.applicationState != .active {
+                    stalledSince = nil
+                    lastBuffered = self.bufferedEnd
+                    lastTime = self.currentTime
+                    lastAccessBytes = accessBytes
+                    continue
+                }
                 // 门：用户还想播、在等数据、item 已就绪、且不在 seek/拖动中。
                 // 不在门里（暂停/播着/换项中）→ 计时清零，不误判。
                 let gated = self.shouldPlay
@@ -681,11 +745,19 @@ final class CustomPlayerController: ObservableObject {
                     && self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                     && self.player.currentItem === self.currentItem
                     && self.currentItem?.status == .readyToPlay
+                // F32：静默 alone 不判死——时间/缓冲冻住时还要传输层也静默
+                // （accessLog 累计字节 5 秒内没涨）才算冻结；播单/key/别处
+                // 分片落袋（字节涨、缓冲末端不动）会重置计时，不误杀。
+                // 残留局限：单个分片下载途中 accessLog 也不刷新（见
+                // captureProgressSnapshot 的注释），慢单片仍可能 20 秒判死；
+                // 公开 API 里没有“单片在途”的信号，这是能拿到的最强佐证。
                 let frozen = gated
                     && abs(self.bufferedEnd - (lastBuffered ?? self.bufferedEnd)) < 0.05
                     && abs(self.currentTime - (lastTime ?? self.currentTime)) < 0.05
+                    && accessBytes == (lastAccessBytes ?? accessBytes)
                 lastBuffered = self.bufferedEnd
                 lastTime = self.currentTime
+                lastAccessBytes = accessBytes
                 if frozen {
                     if stalledSince == nil { stalledSince = Date() }
                     if let since = stalledSince, Date().timeIntervalSince(since) >= 20 {
@@ -849,6 +921,16 @@ final class CustomPlayerController: ObservableObject {
         // 传给 markFailed 做 404 判定：404 不走同线引擎升级，直接切备用线。
         let httpStatusCode = (errorEvent?.errorStatusCode).flatMap { $0 > 0 ? $0 : nil }
             ?? viewModel.resourceLoader?.lastFailureStatusCode
+        // §0 窄门控：403/401 才置 recastResumeAt——Playback.markFailed 的
+        // 重铸分支只认 403/401（且非密钥层、播中、有重铸 link、未重铸过）；
+        // 其它失败（404 等）不置，梯子切到的下一条线从 0:00 起。
+        // 失败点只认 >1 秒的（0:00 附近失败本来就从头播）。
+        if httpStatusCode == 403 || httpStatusCode == 401 {
+            let t = player.currentTime()
+            if t.seconds.isFinite && t.seconds > 1 {
+                recastResumeAt = t
+            }
+        }
         let detail = item.error?.localizedDescription ?? "未知错误"
         viewModel.markFailed("这条线路播放失败（\(detail)）", httpStatusCode: httpStatusCode, failedURL: url)
     }
@@ -928,6 +1010,7 @@ final class CustomPlayerController: ObservableObject {
         wasPlayingBeforeScrub = shouldPlay
         invalidateSeekOperation()
         pendingResumeAt = nil
+        pendingResumeIsContentStart = false
         pendingSeekRecoveryAttempt = nil
         stallKickTask?.cancel()
         hideTask?.cancel()
@@ -966,6 +1049,7 @@ final class CustomPlayerController: ObservableObject {
             performSeek(to: target, phase: .seeking(attempt: 1), isNewUserSeek: true)
         case .unknown:
             pendingResumeAt = target
+            pendingResumeIsContentStart = false // 用户拖动的目标，不是正片起点
             pendingSeekRecoveryAttempt = nil
             isLoading = true
         case .failed:
@@ -1427,6 +1511,7 @@ final class CustomPlayerController: ObservableObject {
         seekPhase = nil
         seekReverting = false
         pendingResumeAt = nil
+        pendingResumeIsContentStart = false
         pendingSeekRecoveryAttempt = nil
         seekGeneration &+= 1
         seekPhaseToken &+= 1
@@ -1605,16 +1690,33 @@ final class CustomPlayerController: ObservableObject {
 
         // ② 死管道：自上次任何信号变化起超过阈值（预算的 60%，最多 15 秒），
         // 且阈值窗口内快照完全无变化。变化只证明管道还活着，不证明 seek 在推进。
+        // F31：静默 alone 不算死管道——AVPlayer 在单个分片下完之前不发布
+        // 新的 loaded range，健康的慢分片也会静默。必须同时满足“播放器
+        // 在等数据且跟不上”（waitingToPlayAtSpecifiedRate + !likelyToKeepUp）；
+        // 拿不准时（播着、跟得上、或暂停态）延长窗口、不重建——单次尝试
+        // 的自适应预算看门狗仍在，晚触发只晚恢复，不丢恢复。
         let lastChange = seekLastProgressUptime > 0 ? seekLastProgressUptime : seekStartUptime
         let deadThreshold = min(seekBudgetSeconds * 0.6, 15)
-        seekDeadPipe = seekStartUptime > 0 && (now - lastChange > deadThreshold)
+        let silent = seekStartUptime > 0 && (now - lastChange > deadThreshold)
+        let stalled = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            && player.currentItem?.isPlaybackLikelyToKeepUp == false
+        if silent && stalled {
+            seekDeadPipe = true
+        } else if silent {
+            // 拿不准：把“最近进展时刻”推到现在，再给一个完整阈值窗口。
+            seekLastProgressUptime = now
+        }
     }
 
     // MARK: - Seek 看门狗（只在前台计时）
 
     private func startSeekWatchdog(operation: UInt64, token: UInt64, timeout: TimeInterval) {
         stopSeekWatchdog()
-        seekWatchdogRemaining = timeout
+        // F30：timeout 0 是故意写的（立刻过期的看门狗让 advanceSeekRecovery
+        // 当场定夺），不是 bug；这里再夹一层 max(0, ·) 纵深防御——
+        // 万一上游传进来负数，scheduleSeekWatchdog 的 max(0, ·) 已兜底，
+        // 这里不让 seekWatchdogRemaining 本身先变成负数。
+        seekWatchdogRemaining = max(0, timeout)
         scheduleSeekWatchdog(operation: operation, token: token)
     }
 
@@ -1695,6 +1797,13 @@ final class CustomPlayerController: ObservableObject {
             if away > 0 {
                 seekAttemptDeadlineUptime += away
                 seekHardDeadlineUptime += away
+                // F31：进展时钟也要顺延——只挪 deadline 不挪这些基线，
+                // 切后台 60 秒再回来，死管道时钟（now - lastChange）会立刻
+                // 超阈值、回前台当场误判重建。60 秒总账仍是“前台活跃时间”，
+                // 不是墙上时间（见 seekHardCapSeconds 的注释）。
+                if seekStartUptime > 0 { seekStartUptime += away }
+                if seekLastProgressUptime > 0 { seekLastProgressUptime += away }
+                if let covered = seekCoveredSinceUptime { seekCoveredSinceUptime = covered + away }
             }
             seekBackgroundedUptime = nil
         }

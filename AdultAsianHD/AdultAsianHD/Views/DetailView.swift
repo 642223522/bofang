@@ -400,10 +400,10 @@ struct DetailView: View {
             // avjoa 这类媒体 host 要 Referer 的站，没头下不下来。
             // 快拼直链（无对应线）时 headers 为空，走老路。
             let line = playerVM.lines.first(where: { $0.url == playerVM.currentURL?.absoluteString })
-            var headers = line?.headers ?? [:]
-            if let referer = line?.referer, !referer.isEmpty {
-                headers["Referer"] = referer
-            }
+            // F42：用下载器 helper 拼头（iPhone UA + Referer + line.cookie，
+            // 线 referer 缺失时用帖页链接兜底）——旧代码只拼 headers + referer，
+            // 缺 Cookie、无帖页兜底。无对应线（快拼直链）时 headers 为空，走老路。
+            let headers = line.map { Downloader.downloadHeaders(for: $0, itemLink: item.link) } ?? [:]
             if url.pathExtension.lowercased() == "m3u8"
                 || url.absoluteString.lowercased().contains("m3u8") {
                 await downloader.downloadHLS(url, title: item.title, headers: headers)
