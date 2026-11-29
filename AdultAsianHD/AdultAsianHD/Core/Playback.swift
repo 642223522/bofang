@@ -214,6 +214,18 @@ enum PlaybackEngine {
         return hint.contains("hlsjs") && isSignedURL(line.url)
     }
 
+    /// 需要拦截器取流的线：签名 URL、自定义头、Cookie、Referer 任一非空。
+    /// hls.js 发不出这些头（Referer 是浏览器禁设头，Cookie/自定义头也受限），
+    /// 这类线必须走 .nativeIntercepted，由拦截器代发请求。
+    /// round #37 第 3 项：原来两处 needsIntercept 都没算 referer，tubejav 的
+    /// sadie 线（Referer=嵌页页才 200）被送进 hls.js 导致无限缓冲。
+    static func needsIntercept(_ line: PlayLine) -> Bool {
+        isSignedURL(line.url)
+            || line.headers?.isEmpty == false
+            || line.cookie?.isEmpty == false
+            || line.referer?.isEmpty == false
+    }
+
     /// 路由表（Q5：证据优先——内容事实 > URL 形态 > hint > 默认）。
     /// 内容事实（首响应状态、重定向落点、首字节签名）只有取过才知道，路由时
     /// 只能按形态 + hint 判；取过之后的内容事实记进账本/不匹配记录，下次同模块
@@ -223,7 +235,8 @@ enum PlaybackEngine {
     ///   .nativeIntercepted，失败时由 markFailed 报明确错误，不无意义重试。
     /// - 媒体形态（.m3u8/.mp4/.mov）：内容优先——hint=embed/webview + 媒体 URL
     ///   不再直接进 WebView（是 HLS 先走 D/P；“须在页上下文里取”的含义记到
-    ///   不匹配日志里，梯度里再考虑 WebView）。hint=hlsjs 的 HLS 优先 hls.js，
+    ///   不匹配日志里，梯度里再考虑 WebView）。hint=hlsjs 的 HLS：带头/签名/Referer
+    ///   的先走拦截器（hls.js 发不出这些头），只有明文无头的才优先 hls.js，
     ///   其次才是拦截器那条（.nativeIntercepted，标明为 Native HLS 兼容实现，
     ///   不要把拦截器说成 hls.js）；hls.js 失败 → 回退到 .nativeIntercepted（一步，不循环）。
     ///   hlsjs+MP4 也可能需要 Cookie/Referer，走 .nativeIntercepted，不直接丢给 AVPlayer 裸播。
@@ -276,15 +289,15 @@ enum PlaybackEngine {
         if isMediaForm {
             if hint.contains("hlsjs") {
                 if ext == "m3u8" || lower.contains(".m3u8") {
+                    // 带头/签名/Referer 的 hlsjs 线不能进 hls.js（发不出头），走拦截器；
+                    // 只有明文、无自定义头、无 Cookie、无 Referer 的才进 hls.js。
+                    if needsIntercept(line) { return .nativeIntercepted }
                     return PlaybackCapabilities.hasHLSJS ? .hlsjs : .nativeIntercepted
                 }
                 // hlsjs+MP4 也可能需要 Cookie/Referer，走拦截器，不裸播。
                 return .nativeIntercepted
             }
-            let needsIntercept = isSignedURL(line.url)
-                || line.headers?.isEmpty == false
-                || line.cookie?.isEmpty == false
-            if needsIntercept { return .nativeIntercepted }
+            if needsIntercept(line) { return .nativeIntercepted }
             if hint.contains("native") || hint.isEmpty { return .native }
             // 未知 hint 的媒体 URL：形态判得出，走拦截器试播。
             return .nativeIntercepted
@@ -299,16 +312,14 @@ enum PlaybackEngine {
         //     不再掉进 Step 4 被 isEmbedURL 误判成嵌页（P0-6：javtiful 回归）。
         //     hint 含 hlsjs 不走这里：classify 把它归为嵌页，hlsjs+媒体 URL
         //     由上面 Step 3 的 hlsjs 分支处理，hlsjs+嵌页 URL 走 Step 4。
-        //     带签名/自定义头/Cookie 或无扩展名 → .nativeIntercepted；
+        //     带签名/自定义头/Cookie/Referer 或无扩展名 → .nativeIntercepted；
         //     明文带扩展名 → .native（与 Step 3 的同类分支一致）。
         let directHint = hint.trimmingCharacters(in: .whitespacesAndNewlines)
         if !isEmbedURL(line.url, playerHint: nil),
            ["mp4", "direct", "avplayer", "hls", "m3u8"].contains(directHint) {
-            let needsIntercept = isSignedURL(line.url)
-                || line.headers?.isEmpty == false
-                || line.cookie?.isEmpty == false
-                || ext.isEmpty
-            if needsIntercept { return .nativeIntercepted }
+            // 带签名/自定义头/Cookie/Referer 或无扩展名 → .nativeIntercepted；
+            // 明文带扩展名 → .native（与 Step 3 的同类分支一致）。
+            if needsIntercept(line) || ext.isEmpty { return .nativeIntercepted }
             return .native
         }
         // 4. 嵌页形态 → WebView（isEmbedURL 已收紧：只认 embed/webview hint
@@ -417,6 +428,11 @@ final class PlayerViewModel: ObservableObject {
     /// 关页后不再自动起播。
     private var backupTask: Task<Void, Never>?
     private var recastTask: Task<Void, Never>?
+    /// 备线还在路上（backupTask 未回来）：快路径失败时先不报红字，等备线。
+    /// round #37 第 6 项：备线要 7–17 秒才到，红字不能抢在备线前面。
+    private var isBackupLoading = false
+    /// 备线未到时已失败的线路原因（等备线回来、无可用线时再报）。
+    private var deferredFailureReason: String?
 
     /// 回环代理实例（currentEngine == .proxy 时持有；换线/停播时释放，见 releaseProxy）。
     private var proxyServer: LoopbackProxyServer?
@@ -779,7 +795,12 @@ final class PlayerViewModel: ObservableObject {
             hint: line.playerHint ?? "",
             networkClass: PlaybackLedger.networkClass
         ) {
-            return cached
+            // round #37 第 3 项：旧记忆可能是在修法前记的 .hlsjs；带头/签名/Referer
+            // 的线不能进 hls.js，直接按新规则重判，不等记忆过期（不手动清全表，
+            // 只越过这一条；其它记忆照常用）。
+            if cached != .hlsjs || !PlaybackEngine.needsIntercept(line) {
+                return cached
+            }
         }
         return PlaybackEngine.route(for: line)
     }
@@ -922,6 +943,8 @@ final class PlayerViewModel: ObservableObject {
     /// 返回 true 表示这条线已被接手（直链已设、嵌入流程已启动，或已交给对应播放器视图）。
     @discardableResult
     private func routeLine(_ line: PlayLine) -> Bool {
+        // 新线接手：之前暂缓的失败原因作废（那条旧线已不在播）。
+        deferredFailureReason = nil
         let engine = self.engine(for: line)
         // 首选引擎即记为已试：回退只去没试过的引擎，不 ping-pong
         //（hlsjs → 拦截器是一步，拦截器失败不再回 hls.js——hls.js 首选时已试过）。
@@ -1056,6 +1079,8 @@ final class PlayerViewModel: ObservableObject {
         finalizeLedgerAttempt(outcome: "关闭嵌入播放", playedOK: false)
         backupTask?.cancel()
         backupTask = nil
+        isBackupLoading = false
+        deferredFailureReason = nil
         recastTask?.cancel()
         recastTask = nil
         embedTask?.cancel()
@@ -1098,6 +1123,8 @@ final class PlayerViewModel: ObservableObject {
         currentHost = host
         lines = []
         failureReason = nil
+        isBackupLoading = false
+        deferredFailureReason = nil
         currentHeaders = nil
         currentEngine = .native
         resourceLoader = nil
@@ -1150,6 +1177,7 @@ final class PlayerViewModel: ObservableObject {
         // Task + [weak self]，代际仍由 playGeneration 拦，旧任务回来丢弃。
         // R3：任务存进 backupTask，只捕获 host/item/generation，await 之后
         // 才取 self；stop()/closeWebView() 取消它，关页后备线回来不再自动起播。）
+        isBackupLoading = true
         backupTask = Task { [weak self] in
             let backup = (try? await host.loadResource(link: item.link, title: item.title)) ?? []
             guard !Task.isCancelled else { return }
@@ -1161,6 +1189,8 @@ final class PlayerViewModel: ObservableObject {
                     merged.append(line)
                 }
                 self.lines = merged
+                // 备线到了：备线加载结束（markFailed 的暂缓判断从此不再等）。
+                self.isBackupLoading = false
                 // 按需发现（run #20）：后台解出的线若能认出种类，先暂定为首选线
                 //（竞速被推迟到首屏之后时，首点不因此慢；种子竞速跑完再覆盖它）。
                 host.noteTappedVideoDiscovery(lines: merged)
@@ -1181,10 +1211,26 @@ final class PlayerViewModel: ObservableObject {
                     }
                     return
                 }
-                // 快路径已经失败过了、备线刚到：有没试过的备线就立刻续上
-                if case .failed = self.status,
+                // 快路径已经失败过了、备线刚到：有没试过的备线就立刻续上。
+                // 状态可能是 .failed，也可能是备线未到时暂缓的 .loading——
+                // 只要当前线已在 failedURLs 里，就说明它失败过，该续上备线；
+                // 当前线没失败过（如快路径已在播）绝不换线。
+                // 注意：PlayerStatus.failed 带关联值，不能裸比较（== .failed 编不过），
+                // 用 if case 模式匹配（pre-push 清单第 1 条，run #30 教训）。
+                let statusFailed: Bool = {
+                    if case .failed = self.status { return true }
+                    return false
+                }()
+                let currentFailed = self.currentURL.map { self.failedURLs.contains($0.absoluteString) } ?? false
+                if (statusFailed || currentFailed),
                    let next = merged.first(where: { !self.failedURLs.contains($0.url) }) {
+                    self.deferredFailureReason = nil
                     self.routeLine(next)
+                } else if let deferred = self.deferredFailureReason {
+                    // 备线回来了也没有没试过的线：把暂缓的失败原因报出来。
+                    self.failureReason = deferred
+                    self.status = .failed(deferred)
+                    self.deferredFailureReason = nil
                 }
             }
         }
@@ -1220,6 +1266,8 @@ final class PlayerViewModel: ObservableObject {
         finalizeLedgerAttempt(outcome: "切集", playedOK: false)
         backupTask?.cancel()
         backupTask = nil
+        isBackupLoading = false
+        deferredFailureReason = nil
         recastTask?.cancel()
         recastTask = nil
         currentURL = nil
@@ -1279,6 +1327,22 @@ final class PlayerViewModel: ObservableObject {
             failureReason = "这条线路的地址不对，播不了"
             status = .failed("这条线路的地址不对，播不了")
         }
+    }
+
+    /// 终局失败上报：备线还在路上时暂缓报红（等备线回来再定），否则立即报 .failed。
+    /// 账本已按失败记好（调用方在终局前已 finalize + 记路线失败），这里只决定 UI 状态。
+    /// 暂缓的原因存在 deferredFailureReason 里，备线回来后无可用线时补报
+    ///（备线块的 else-if 分支）；备线带回可用线时直接续线，暂缓原因作废。
+    /// round #37 第 6 项：快路径 404 时备线要 7–17 秒才到，红字不能抢在备线前面。
+    private func reportTerminalFailure(_ reason: String) {
+        if isBackupLoading {
+            deferredFailureReason = reason
+            failureReason = nil
+            status = .loading
+            return
+        }
+        failureReason = reason
+        status = .failed(reason)
     }
 
     /// 播放器报错时调（Views 层监听 AVPlayerItemFailedToPlayToEndTime 等）。
@@ -1355,9 +1419,9 @@ final class PlayerViewModel: ObservableObject {
                     routeLine(next)
                     return
                 }
-                failureReason = layeredReason(stage: .keyFetch, statusCode: failureStatusCode, fallback: reason)
-                status = .failed(failureReason!)
+                let terminalReason = layeredReason(stage: .keyFetch, statusCode: failureStatusCode, fallback: reason)
                 finalizeLedgerAttempt(outcome: "密钥过期/一次性 token 失效", playedOK: false)
+                reportTerminalFailure(terminalReason)
                 return
             }
             if hintIsHLSJS {
@@ -1464,17 +1528,17 @@ final class PlayerViewModel: ObservableObject {
         }
         if !PlaybackCapabilities.hasSoftwareDecoder, PlaybackEngine.isUnsupportedContainer(current) {
             let ext = URL(string: current)?.pathExtension.lowercased() ?? ""
-            failureReason = "这条线路是 .\(ext) 格式，需要软解播放器，当前版本未集成软解"
-            status = .failed(failureReason!)
-            finalizeLedgerAttempt(outcome: failureReason!, playedOK: false)
+            let unsupportedReason = "这条线路是 .\(ext) 格式，需要软解播放器，当前版本未集成软解"
+            finalizeLedgerAttempt(outcome: unsupportedReason, playedOK: false)
+            reportTerminalFailure(unsupportedReason)
             return
         }
-        failureReason = layeredReason(stage: failureStage, statusCode: failureStatusCode, fallback: reason)
-        status = .failed(failureReason!)
-        finalizeLedgerAttempt(outcome: failureReason!, playedOK: false)
+        let terminalReason = layeredReason(stage: failureStage, statusCode: failureStatusCode, fallback: reason)
+        finalizeLedgerAttempt(outcome: terminalReason, playedOK: false)
         if let line = currentLine {
             PlaybackLedger.shared.recordRouteFailure(key: routeMemoryKey(for: line), clearClass: failureStage != nil)
         }
+        reportTerminalFailure(terminalReason)
     }
 
     /// 分层错误文案：播单/key/分片 + HTTP 状态码；没分层信息时退回原 reason。
@@ -1561,6 +1625,8 @@ final class PlayerViewModel: ObservableObject {
         finalizeLedgerAttempt(outcome: "停播", playedOK: false)
         backupTask?.cancel()
         backupTask = nil
+        isBackupLoading = false
+        deferredFailureReason = nil
         recastTask?.cancel()
         recastTask = nil
         embedTask?.cancel()
