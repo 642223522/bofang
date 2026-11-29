@@ -3305,13 +3305,16 @@ final class WidgetHost: @unchecked Sendable {
                 description: dict["description"] as? String ?? "",
                 playerHint: dict["playerHint"] as? String,
                 referer: (dict["referer"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-                // item 18 方案 A：模块声明的正片起点（秒；MissAV 片头拼接用），没给就是 nil。
-                skipToSeconds: dict["skipToSeconds"] as? Double,
-                // 朋友桥标记：模块说这条线要剥广告（onlybokep.js 透传），以前直接丢了。
+                // 6.3（构建 #99 错误 4）：PlayLine init 声明顺序是 adStrip → headers → cookie
+                // → skipToSeconds，调用点必须跟声明一致——skipToSeconds 只能放最后（只把 adStrip
+                // 提到 skipToSeconds 前面还不够，headers/cookie 也要在 skipToSeconds 前面）。
                 adStrip: (dict["adStrip"] as? Bool) ?? false,
+                // 朋友桥标记：模块说这条线要剥广告（onlybokep.js 透传），以前直接丢了。
                 // 共享契约（A 路 Models 侧字段）：模块给的 headers/cookie 解析进模型，没给就是 nil，不要丢。
                 headers: Self.headersDict(from: dict),
-                cookie: Self.cookieString(from: dict)
+                cookie: Self.cookieString(from: dict),
+                // item 18 方案 A：模块声明的正片起点（秒；MissAV 片头拼接用），没给就是 nil。
+                skipToSeconds: dict["skipToSeconds"] as? Double,
             ))
         }
         return lines

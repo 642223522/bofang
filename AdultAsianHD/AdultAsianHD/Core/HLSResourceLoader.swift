@@ -584,7 +584,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         prefetchTask?.cancel()
         stateLock.unlock()
         let task = Task { [weak self] in
-            await self?.prefetchFirstFrame(for: url)
+            guard let self else { return }
+            await self.prefetchFirstFrame(for: url)
         }
         stateLock.lock()
         prefetchTask = task

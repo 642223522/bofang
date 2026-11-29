@@ -915,14 +915,14 @@ final class LoopbackProxyServer: NSObject {
                 ))
             }
             recordActual(mapping: context.mapping, status: http.statusCode, bytes: context.receivedBytes, servedFromCache: false)
-            let waiters = snapshotWaiters(context)
+            let terminalWaiters = snapshotWaiters(context)
             let chunked = context.streamContentLength == nil
             if chunked {
                 sendTerminalChunk(connection: context.connection, queue: context.queue)
             } else {
                 sendClose(connection: context.connection, queue: context.queue)
             }
-            for waiter in waiters {
+            for waiter in terminalWaiters {
                 recordActual(mapping: context.mapping, status: http.statusCode, bytes: context.receivedBytes, servedFromCache: false)
                 if chunked {
                     sendTerminalChunk(connection: waiter.connection, queue: waiter.queue)
@@ -1912,6 +1912,9 @@ final class LoopbackProxyServer: NSObject {
         // 铁律：预取拉的这次本该是唯一一次上游拉取，缓存里已有就不再拉）。
         let text: String
         let finalURL: URL
+        // 6.3（构建 #99 错误 3）：取回的响应头——缓存命中时没有新响应就是空字典；
+        // else 分支取到响应后填。不能直接引 else 分支里绑的 http（出了分支就越界）。
+        var fetchedHeaders: [String: String] = [:]
         if let cached = playlistCache?.text(for: entryURL.absoluteString) {
             text = cached.text
             finalURL = cached.finalURL
@@ -1933,6 +1936,7 @@ final class LoopbackProxyServer: NSObject {
             if Task.isCancelled { return }
             text = String(decoding: data, as: UTF8.self)
             finalURL = http.url ?? entryURL
+            fetchedHeaders = forwardedHeaders(from: http)
         }
         if Task.isCancelled { return }
         guard text.contains("#EXTM3U") else { return }
@@ -1942,7 +1946,7 @@ final class LoopbackProxyServer: NSObject {
         cacheResponse(token: token, range: nil, response: CachedResponse(
             status: 200,
             contentType: "application/vnd.apple.mpegurl",
-            headers: forwardedHeaders(from: http),
+            headers: fetchedHeaders,
             body: Data(rewritten.utf8)
         ))
         playlistCache?.store(text: text, finalURL: finalURL, for: entryURL.absoluteString)
