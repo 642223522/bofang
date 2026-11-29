@@ -924,17 +924,16 @@ final class PlayerViewModel: ObservableObject {
 
     /// 给一条拦截线路建 HLSResourceLoader：头用 interceptedHeaders，Cookie 单独传；
     /// 密钥 403 重铸回调挂到 handleKeyAuthFailure。
-    /// item 7③：按 host 分流只对验证 scope 开（pornjav 明文 HLS、
-    /// thaiporntv AES-128 先验；其余 scope 走旧路，不做全站切换）。
+    /// item 7③：按 host 分流——2026-11-29 门控已过（pornjav / thaiporntv / roshy
+    /// 真机验证通过），白名单已删，全部 scope 自动按 host 分类走分流。
     /// needsProxyHeaders：这条线要不要凭据头；hasOneTimeToken：播单 URL
     /// 是不是一次性签名；forcedProxyHosts：本次会话棘轮快照。
     private func makeResourceLoader(for line: PlayLine) -> HLSResourceLoader {
         let scope = currentModuleId
-        let splitEnabled = (scope == "user.pornjav" || scope == "user.thaiporntv")
         let loader = HLSResourceLoader(
             headers: interceptedHeaders(for: line),
             cookie: line.cookie,
-            splitEnabled: splitEnabled,
+            splitEnabled: true,
             needsProxyHeaders: PlaybackEngine.needsIntercept(line),
             hasOneTimeToken: PlaybackEngine.isSignedURL(line.url),
             forcedProxyHosts: proxyForcedHosts,

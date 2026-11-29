@@ -80,8 +80,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private let allHeaders: [String: String]
 
     /// item 7③：按 host 分流的开关与快照（建 loader 时一次定型，播中不改）。
-    /// splitEnabled：只对验证 scope（pornjav / thaiporntv）开；其余 scope
-    /// 走旧路（分片绝对 https 直连），不做全站切换。
+    /// splitEnabled：2026-11-29 起全站开（门控已过，白名单已删）；关时
+    /// 走旧路（分片绝对 https 直连）。
     /// needsProxyHeaders：这条线要不要凭据头（Referer/UA/Cookie 任一非空）；
     /// hasOneTimeToken：播单 URL 是一次性 token（签了名、现取现铸）。
     /// forcedProxyHosts：本次会话已判死直连、强制走代理的 host（ViewModel
