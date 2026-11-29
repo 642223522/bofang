@@ -55,6 +55,9 @@ final class HostClassifier: @unchecked Sendable {
     private var scopePoisonedHosts: [String: Set<String>] = [:]
     /// scope → 该 scope 下判过 clean 的 host（known-clean 的依据）。
     private var scopeCleanHosts: [String: Set<String>] = [:]
+    /// 网络代次（F13）：resetForNetworkChange() 每调一次 +1；classify 主路与
+    /// 迟到结论写缓存时验代次——reset 期间在途的旧分类不把过期结论写回来。
+    private var generation = 0
 
     private init() {}
 
@@ -62,14 +65,22 @@ final class HostClassifier: @unchecked Sendable {
     func classify(host: String, scope: String? = nil) async -> HostClass {
         let key = host.lowercased()
         guard !key.isEmpty else { return .unknown }
+        // F13：记下进来的代次；下面两处写缓存都验代次——reset 之后在途的
+        // 旧分类只把结论还给本次调用方，不写进缓存/scope 记忆。
+        let gen = lock.withLock { generation }
         if let cached = lock.withLock({ cache[key] }), cached.expiresAt > Date() {
             // F12：缓存命中也要把结论记进 scope 记忆——否则先缓存的结论
             // 永远进不了 scope 记忆，scope 会被误判成 known-clean。
-            lock.withLock { recordScopeEvidenceLocked(scope: scope, result: cached.value, key: key) }
+            lock.withLock {
+                if generation == gen {
+                    recordScopeEvidenceLocked(scope: scope, result: cached.value, key: key)
+                }
+            }
             return cached.value
         }
         let result = await classifyUncached(host: key)
         lock.withLock {
+            guard generation == gen else { return }
             let ttl = result == .unknown ? Self.unknownTTL : Self.cleanTTL
             cache[key] = CachedClass(value: result, expiresAt: Date().addingTimeInterval(ttl))
             recordScopeEvidenceLocked(scope: scope, result: result, key: key)
@@ -93,11 +104,13 @@ final class HostClassifier: @unchecked Sendable {
     /// 污染网后仍会被当成 known-clean。调用点：DoHFallbackClient
     /// .resetForNetworkChange() 内（三个 ND 网络切换入口都经它，与 DoH
     /// 偏好/IP 缓存一起落地）——那一行不在本文件，见 fix-round6 报告。
+    /// 代次 +1：在途的旧分类写缓存时验代次，过期结论写不回来。
     func resetForNetworkChange() {
         lock.withLock {
             cache.removeAll()
             scopePoisonedHosts.removeAll()
             scopeCleanHosts.removeAll()
+            generation += 1
         }
     }
 
@@ -125,10 +138,14 @@ final class HostClassifier: @unchecked Sendable {
     /// 结论写进缓存，下次命中）。
     private func classifyUncached(host: String) async -> HostClass {
         let box = ClassifyGateBox()
+        // F13：迟到结论也验代次——reset 后旧 detached 任务不许覆盖新缓存
+        //（reset 后新分类可能已把该 host 记成 unknown，旧结论再写回来
+        // 就是过期状态复活）。
+        let gen = lock.withLock { generation }
         Task.detached(priority: .utility) { [weak self] in
             let result = Self.classifyBySystemResolver(host: host)
             box.complete(with: result)
-            self?.storeLateClassification(host: host, result: result)
+            self?.storeLateClassification(host: host, result: result, generation: gen)
         }
         return await box.wait(timeout: Self.classifyTimeout)
     }
@@ -142,13 +159,13 @@ final class HostClassifier: @unchecked Sendable {
 
     /// 迟到的真实结论进缓存：只覆盖 unknown 条目（clean/poisoned 已是实测
     /// 结论，不拿更晚的答案去顶；scope 记忆由 classify() 主路在下次缓存
-    /// 命中时按 F12 补记）。
-    private func storeLateClassification(host: String, result: HostClass) {
+    /// 命中时按 F12 补记）。F13：验代次——reset 之后旧 detached 任务的
+    /// 结论不再写（哪怕缓存里是 reset 后新记的 unknown 也不覆盖）。
+    private func storeLateClassification(host: String, result: HostClass, generation gen: Int) {
         guard result != .unknown else { return }
         lock.withLock {
-            if cache[host]?.value == .unknown {
-                cache[host] = CachedClass(value: result, expiresAt: Date().addingTimeInterval(Self.cleanTTL))
-            }
+            guard generation == gen, cache[host]?.value == .unknown else { return }
+            cache[host] = CachedClass(value: result, expiresAt: Date().addingTimeInterval(Self.cleanTTL))
         }
     }
 
@@ -198,17 +215,23 @@ private final class ClassifyGateBox: @unchecked Sendable {
     private var result: HostClass?
     private var cont: CheckedContinuation<HostClass, Never>?
     private var done = false
+    /// 超时任务（G2）：complete() 先赢时取消它，不留 ≤2 秒的 stray timer。
+    private var timeoutTask: Task<Void, Never>?
 
     /// 解析任务完成时调：只认第一次（超时先赢了就丢弃）。
     func complete(with value: HostClass) {
-        let toResume: CheckedContinuation<HostClass, Never>? = lock.withLock {
-            guard !done else { return nil }
+        let (toResume, timeout): (CheckedContinuation<HostClass, Never>?, Task<Void, Never>?) = lock.withLock {
+            guard !done else { return (nil, nil) }
             done = true
             result = value
             let c = cont
             cont = nil
-            return c
+            let t = timeoutTask
+            timeoutTask = nil
+            return (c, t)
         }
+        // 先取消超时任务再 resume：等候者醒来时计时器已死，不留尾巴。
+        timeout?.cancel()
         toResume?.resume(returning: value)
     }
 
@@ -224,10 +247,15 @@ private final class ClassifyGateBox: @unchecked Sendable {
                 cont.resume(returning: existing)
                 return
             }
-            Task {
+            let t = Task {
                 try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0.1) * 1_000_000_000))
                 self.complete(with: .unknown)
             }
+            // G2：超时任务存起来——complete() 先赢时取消它。存的动作紧跟
+            // Task 创建（sleep 至少 0.1 秒，不可能在这窗口里先跑完）；
+            // 即便解析任务在这窗口里先赢，complete() 拿到的 timeoutTask
+            // 为 nil 也无害，超时的那次 complete() 会被 done 守卫丢弃。
+            lock.withLock { timeoutTask = t }
         }
     }
 }

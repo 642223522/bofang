@@ -426,6 +426,32 @@ final class PlayerViewModel: ObservableObject {
     /// 密钥层试过、播单/分片层就不再试，反之亦然（round #37 第 5 项 A 档）。
     /// play(item:)/stop() 时清掉（新片/新一集重新算）。
     private var recastAttemptedURLs: Set<String> = []
+    /// 待消费的重铸续播点（C-P1c）：只有 attemptNonKeyRecast 成功、切到重铸线时才置
+    ///（秒数 + 重铸线 URL 一起记；控制器 load() 只在加载的 URL 就是这条重铸线时
+    /// 才消费一次）。重铸失败时不置——梯子线从 0:00 起；新会话时控制器清掉。
+    /// 归 Playback 管，不归控制器：只有这里知道重铸到底成没成——控制器提前置标志
+    /// 会在重铸失败走梯子时误续播（ChatGPT C-P1c 的原 bug：密钥层 403 也置标志，
+    /// 普通备用线进 load() 会跳到失败点续播）。
+    private(set) var pendingRecastResumeSeconds: Double?
+    private(set) var pendingRecastLineURL: String?
+
+    /// 取走待消费的重铸续播点（C-P1c）：只有要加载的 URL 就是重铸线时才给（并清掉）；
+    /// 其它线（梯子/手动切线）不给，标志留着等重铸线自己来取。
+    /// 返回秒数（nil = 没有待消费的重铸续播点，或这条线不是重铸线）。
+    func consumePendingRecastResume(for url: URL?) -> Double? {
+        guard let seconds = pendingRecastResumeSeconds,
+              let lineURL = pendingRecastLineURL,
+              let url, url.absoluteString == lineURL else { return nil }
+        pendingRecastResumeSeconds = nil
+        pendingRecastLineURL = nil
+        return seconds
+    }
+
+    /// 新会话：重铸续播点作废（不是同一部片/同一集的失败恢复）。
+    func clearPendingRecastResume() {
+        pendingRecastResumeSeconds = nil
+        pendingRecastLineURL = nil
+    }
     /// 当前片/当前集的现铸入口（分集 epLink）：hlsjs 签名线播放时刻现铸、密钥 403 重铸都用它。
     /// play(item:host:) 没有 epLink，只有 playLine(_:recastLink:) 能给它。
     private var currentRecastLink: String?
@@ -1013,10 +1039,14 @@ final class PlayerViewModel: ObservableObject {
     /// 地址，即“现取现铸”）；没 link 的单发 URL 没法重铸，直接走梯子。
     /// 一次性 token 的线不会走到这里——那类线在 keyFetch 层失败时已由 markFailed
     /// 的过期分支记进 expiredTokenURLs 并切线，且本函数调用前也先查 expiredTokenURLs。
+    /// resumeSeconds（C-P1c）：失败时刻的续播候选点（markFailed 从调用方收来）；
+    /// 只有铸出新线时才置进 pendingRecastResumeSeconds（连同新线 URL 一起记，
+    /// load() 只在加载这条重铸线时才消费）——铸不出时不置，梯子线从 0:00 起。
     private func attemptNonKeyRecast(
         failedURL: String, link: String, host: WidgetHost,
         generation: UUID, reason: String,
-        stage: PlaybackFailureStage?, statusCode: Int?
+        stage: PlaybackFailureStage?, statusCode: Int?,
+        resumeSeconds: Double?
     ) async {
         let title = currentRecastTitle ?? ""
         // 重铸独立 deadline（约 20s，与备线同一套竞速写法）：JS 承诺窗口约 30s
@@ -1048,6 +1078,12 @@ final class PlayerViewModel: ObservableObject {
         failedURLs.remove(first.url)
         // 账本：这条线是播放时刻现铸的（播中非密钥 403 后的重铸），stage 至少到 mint。
         ledgerRecastAtPlay = true
+        // C-P1c：重铸成功才置续播点（秒数 + 重铸线 URL 一起记）——失败路径
+        // 不置，梯子线从 0:00 起；控制器只在加载这条重铸线时才消费。
+        if let seconds = resumeSeconds {
+            pendingRecastResumeSeconds = seconds
+            pendingRecastLineURL = first.url
+        }
         routeLine(first)
     }
 
@@ -1577,6 +1613,13 @@ final class PlayerViewModel: ObservableObject {
         _ reason: String,
         stage: PlaybackFailureStage? = nil,
         httpStatusCode: Int? = nil,
+        /// 本次失败自己的 HTTP 状态码（C-P1c）：调用方从播放器 item 自身取的
+        ///（errorLog / item.error），不用 loader 的陈旧值——只供重铸判定用；
+        /// 404 判定仍用 httpStatusCode（含 loader 兜底）。不传 = 没有自己的状态码。
+        ownHttpStatusCode: Int? = nil,
+        /// 重铸续播候选点（秒，C-P1c）：调用方算的失败时刻；只在重铸分支真正
+        /// 走通时经 attemptNonKeyRecast 置进 pendingRecastResumeSeconds。
+        recastCandidateSeconds: Double? = nil,
         failedURL: URL? = nil
     ) {
         // 所有调用方都在主线程（PlayerViewModel 是 @MainActor）：不断言就
@@ -1634,7 +1677,9 @@ final class PlayerViewModel: ObservableObject {
             // 密钥层（.keyFetch）不走这里——密钥 403 已由上面的过期分支与拦截器的
             // handleKeyAuthFailure 处理过；播单/分片层（.playlistFetch/.segmentFetch/
             // stage 为 nil 的直连分片 403）才重铸。必须同时满足：
-            // ① 状态码 403/401；② 正在播（status == .playing，起播阶段的 403
+            // ① 状态码 403/401（本次失败自己的，ownHttpStatusCode——不用
+            // failureStatusCode 里的 loader 兜底值，见 markFailed 签名的注释）；
+            // ② 正在播（status == .playing，起播阶段的 403
             // 说明线本身就没起来，走正常梯子）；③ 有 link 可重调 loadResource
             //（epLink 优先，缺失退回当前帖页——没 link 的单发 URL 没法重铸）；
             // ④ 该 URL 本次播放还没重铸过（密钥链与非密钥链共用 recastAttemptedURLs，
@@ -1642,7 +1687,9 @@ final class PlayerViewModel: ObservableObject {
             // 绝不重铸）。重铸期间先把 URL 记进 failedURLs（重复失败回调被顶部的
             // guard 吞掉，不会误杀新线），状态回 .loading，梯子暂缓；重铸失败时
             // attemptNonKeyRecast 会把 URL 从 failedURLs 摘掉、重调 markFailed 走梯子。
-            if (failureStatusCode == 403 || failureStatusCode == 401),
+            // 续播点（recastCandidateSeconds）只经 attemptNonKeyRecast 成功时置进
+            // pendingRecastResumeSeconds——C-P1c：这里不置，失败走梯子时不续播。
+            if (ownHttpStatusCode == 403 || ownHttpStatusCode == 401),
                failureStage != .keyFetch,
                status == .playing,
                let link = currentRecastLink ?? currentItemLink,
@@ -1657,7 +1704,8 @@ final class PlayerViewModel: ObservableObject {
                 Task { await attemptNonKeyRecast(
                     failedURL: current, link: link, host: host,
                     generation: generation, reason: reason,
-                    stage: failureStage, statusCode: failureStatusCode
+                    stage: failureStage, statusCode: failureStatusCode,
+                    resumeSeconds: recastCandidateSeconds
                 ) }
                 return
             }

@@ -454,8 +454,9 @@ private final class HostChannel {
     // MARK: 页内 fetch（同源）
 
     /// 同源页内 fetch：JS fetch + arrayBuffer，超 8MB 先拒，分块 base64 取回。
-    /// 外层只管缓冲清理：成功路径由 impl 自己删，失败/取消路径这里 fire-and-
-    /// forget 删（原任务可能已取消，新起一个任务删，不等结果）。
+    /// 外层管取消与缓冲清理：取消时先 abort 页内请求（C-P1b，见 abortPageFetch），
+    /// 再删缓冲；成功路径由 impl 自己删，失败路径这里 fire-and-forget
+    /// 删（原任务可能已取消，新起一个任务删，不等结果），取消路径由 abortPageFetch 清理。
     private func fetchInPage(
         url: URL,
         method: String,
@@ -465,18 +466,48 @@ private final class HostChannel {
     ) async throws -> WebFetchResult {
         let bufferID = UUID().uuidString
         do {
-            return try await fetchInPageImpl(
-                url: url, method: method, headers: headers, body: body,
-                bufferID: bufferID, timeout: timeout
-            )
+            return try await withTaskCancellationHandler {
+                try await fetchInPageImpl(
+                    url: url, method: method, headers: headers, body: body,
+                    bufferID: bufferID, timeout: timeout
+                )
+            } onCancel: {
+                // C-P1b：只结算 Swift 等候不够——页内 fetch 还在跑，失败路径
+                // 的删缓冲可能赶在它写回之前，白删。先 abort 再删：abort 让
+                // 挂起的 fetch 结算（reject），结算后不会再写缓冲。
+                Task { @MainActor [weak self] in
+                    await self?.abortPageFetch(bufferID: bufferID)
+                }
+            }
         } catch {
-            // F3：失败/取消也要删页内缓冲，不然它一直占着内存等下次同 id
+            // F3：失败也要删页内缓冲，不然它一直占着内存等下次同 id
             // 碰巧复用（id 是 UUID 不会复用，但不删就是一次泄漏）。
-            Task { @MainActor [weak self] in
-                try? await self?.evaluateJS("delete window.__xspFetchBuffers[\(jsonString(bufferID))]")
+            // 6.2（Gemini 审 6.1 的第二条）：取消时不删——onCancel 的
+            // abortPageFetch 已在同一任务里按 abort→删的顺序清理；这里再起
+            // 一个无序任务删，可能赶在 abort 之前、而页内 fetch 随后写回缓冲，
+            // 漏一个 ≤8MB 的缓冲条目。非取消错误才走这里删（那时 fetch 已结算，
+            // 不会再写缓冲）。
+            if !(error is CancellationError) {
+                Task { @MainActor [weak self] in
+                    try? await self?.evaluateJS("delete window.__xspFetchBuffers[\(jsonString(bufferID))]")
+                }
             }
             throw error
         }
+    }
+
+    /// 取消页内 fetch（C-P1b）：先 abort 对应 ID 的 controller，再删缓冲——
+    /// 两步顺序跑在同一任务里，abort 已确认落到页内才删；abort 后的 fetch
+    /// 只会 reject，不会再写缓冲。controller 登记已被脚本 finally 摘掉
+    /// 或根本不存在时 abort 是空操作；删缓冲是幂等的。
+    private func abortPageFetch(bufferID: String) async {
+        let idJSON = jsonString(bufferID)
+        try? await evaluateJS("""
+        (function(){
+          var cs = window.__xspFetchControllers; if (cs) { var c = cs[\(idJSON)]; if (c) { try { c.abort(); } catch(e){} } }
+        })()
+        """)
+        try? await evaluateJS("delete window.__xspFetchBuffers[\(idJSON)]")
     }
 
     /// 同源页内 fetch 的实现（见 fetchInPage 的外层注释）。
@@ -501,24 +532,32 @@ private final class HostChannel {
         // F3：缓冲按请求 id 存在 window.__xspFetchBuffers[id] 里——通道
         // 允许 2 个并发取页，全局单缓冲会被后到的请求覆盖（旧
         // window.__xspFetchBuf 已删）。
+        // C-P1b：controller 按请求 id 登记在 window.__xspFetchControllers
+        // 里——Swift 侧取消时 abort 它（见 fetchInPage 的 onCancel），不只
+        // 结算 Swift 等候；finally 里摘登记。写缓冲前查 signal.aborted——
+        // abort 后 arrayBuffer 仍可能 resolve，拦住它才不会在清理后又写回缓冲。
         let js = """
         window.__xspFetchBuffers = window.__xspFetchBuffers || {};
+        window.__xspFetchControllers = window.__xspFetchControllers || {};
         var init = { method: \(methodJSON), headers: \(headersJSON), credentials: 'include' };
         if (\(bodyB64.isEmpty ? "false" : "true")) {
           init.body = Uint8Array.from(atob("\(bodyB64)"), function(c){ return c.charCodeAt(0); });
         }
         var __xspAbort = new AbortController();
+        window.__xspFetchControllers[\(bufferIDJSON)] = __xspAbort;
         init.signal = __xspAbort.signal;
         var __xspTimer = setTimeout(function(){ __xspAbort.abort(); }, \(Int(max(timeout, 1) * 1000)));
         try {
           var r = await fetch(\(urlJSON), init);
           var buf = await r.arrayBuffer();
+          if (__xspAbort.signal.aborted) { throw new DOMException('fetch aborted', 'AbortError'); }
           window.__xspFetchBuffers[\(bufferIDJSON)] = buf;
           var hdrs = {};
           r.headers.forEach(function(v, k){ hdrs[k] = v; });
           return JSON.stringify({ status: r.status, url: r.url, headers: hdrs, bytes: buf.byteLength });
         } finally {
           clearTimeout(__xspTimer);
+          delete window.__xspFetchControllers[\(bufferIDJSON)];
         }
         """
         let meta = try await evaluateJSON(js)
@@ -834,8 +873,10 @@ private final class HostChannel {
     /// F6：旧代码只取消 inFlight 任务，导航/等候队列的 continuation 永远
     /// 挂起。 teardown 现在：标记 closed（后续取页直接报 unavailable），
     /// 把待完成导航以 CancellationError 结算，把两个等候队列全部放行
-    ///（Never continuation 只能 resume；等候者醒来后撞上 isClosed 检查
-    /// 退出，见 runFetch/navigate），再取消在途任务。重复 teardown 是空操作。
+    ///（Never continuation 只能 resume；fetch 等候者用 false 唤醒——取消
+    /// 路径，不装 slot 释放 defer，见 C-P1a；导航等候者用 true 唤醒——锁
+    /// 让渡给它，醒来后撞上 isClosed 检查退出，见 navigate），再取消
+    /// 在途任务。重复 teardown 是空操作。
     func teardown() {
         guard !isClosed else { return }
         isClosed = true
@@ -846,7 +887,11 @@ private final class HostChannel {
         }
         let fWaiters = fetchWaiters
         fetchWaiters.removeAll()
-        fWaiters.forEach { $0.cont.resume(returning: true) }
+        // C-P1a：fetch 等候者用 false 唤醒（取消路径）——true 意味着“拿到
+        // 了 slot”，但 teardown 没给他们加过 runningFetches；醒来后
+        // runFetch 的 defer 会把没拥有过的 slot 释放掉，计数失真。
+        // false 让他们在 acquireFetchSlot 里直接抛取消，不装 defer。
+        fWaiters.forEach { $0.cont.resume(returning: false) }
         let nWaiters = navWaiters
         navWaiters.removeAll()
         nWaiters.forEach { $0.cont.resume(returning: true) }
@@ -935,19 +980,15 @@ private final class HostChannel {
     /// WebKit 不回调就永远挂起），调用方会被拖过 deadline 很久。
     /// 取消同样走这扇门：调用方取消时门立刻以 CancellationError 结算，
     /// 不等底层操作。调用点签名不变（withTimeout(seconds:operation:)）。
+    /// 门状态是文件作用域的泛型 TimeoutGateState<T>（C-P0a：Swift 不允许
+    /// 在泛型函数内嵌套声明 nominal type）——只在 MainActor 上碰
+    ///（HostChannel 全类 @MainActor，两个 Task 也都钉在 MainActor 上），
+    /// 不用另加锁。
     /// 注意：没有加 `T: Sendable`——navigate() 的 T 是 NavigationOutcome，
     /// 含 Error（非 Sendable），加了约束那处调用点直接编译错。
     private func withTimeout<T>(seconds: TimeInterval, operation: @escaping () async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        // 门状态只在 MainActor 上碰（HostChannel 全类 @MainActor，两个
-        // Task 也都钉在 MainActor 上），不用另加锁。
-        final class GateState: @unchecked Sendable {
-            var done = false
-            var cont: CheckedContinuation<T, Error>?
-            var opTask: Task<Void, Never>?
-            var timerTask: Task<Void, Never>?
-        }
-        let state = GateState()
+        let state = TimeoutGateState<T>()
         @MainActor func settle(_ result: Result<T, Error>) {
             guard !state.done else { return }
             state.done = true
@@ -970,7 +1011,15 @@ private final class HostChannel {
                     }
                 }
                 state.timerTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0.1) * 1_000_000_000))
+                    // C-P2b：sleep 被取消就直接停，不跑超时分支——try? 会吞掉
+                    // 取消错误，继续往下 settle 超时就会和调用方取消竞态
+                    //（谁先跑，谁决定调用方看到 CancellationError 还是超时）。
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(max(seconds, 0.1) * 1_000_000_000))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
                     settle(.failure(WebFetchError.timeout))
                     state.opTask?.cancel()
                 }
@@ -1019,7 +1068,14 @@ private final class HostChannel {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
                 let b = OneShot(cont)
                 box = b
-                webView.callAsyncJavaScript(script, in: .page) { result in
+                // C-P0b：completion-handler 重载是
+                // callAsyncJavaScript(_:arguments:in:in:completionHandler:)——
+                // 两个 in: 分别是 frame（WKFrameInfo?）与 contentWorld；
+                // 旧写法 in: .page 是把 .page 传给 frame，还缺 contentWorld。
+                // 已按 WebKit 头文件 WKWebView.h 唯一声明
+                // callAsyncJavaScript:arguments:inFrame:inContentWorld:
+                // completionHandler: 核对过。
+                webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
                     Task { @MainActor in
                         switch result {
                         case .success(let value): b.resume(returning: value)
@@ -1087,9 +1143,14 @@ private final class HostChannel {
 
     /// 导航完成（didFinish）。navigation 是 delegate 回调带的对象；
     /// 与 pendingNavigationID 不是同一只时，是超时后迟到的旧回调，直接丢弃（F4）。
-    /// navigation 为 nil 时无法比对，按当前这次认（不挂起）。
+    /// navigation 为 nil 时无法比对，按当前这次认（不挂起）——目前唯一
+    /// 调用方是 ChannelDelegate，始终传 delegate 带来的 navigation；nil
+    /// 只留给防御性调用。C-P2c：非 nil 回调必须有匹配的非 nil pending ID，
+    /// load 返回 nil 时也不能让旧回调认领新的 pending 导航。
     func completeNavigation(_ outcome: NavigationOutcome, navigation: WKNavigation? = nil) {
-        if let navigation, let pending = pendingNavigationID, navigation !== pending { return }
+        if let navigation {
+            guard let pending = pendingNavigationID, navigation === pending else { return }
+        }
         guard let box = pendingNavigation else { return }
         pendingNavigation = nil
         pendingNavigationID = nil
@@ -1108,6 +1169,17 @@ private struct FetchWaiter {
 private struct NavWaiter {
     let id: UUID
     let cont: CheckedContinuation<Bool, Never>
+}
+
+/// withTimeout 的门状态（C-P0a）：必须是文件作用域的泛型类型——Swift
+/// 不允许在泛型函数内嵌套声明 nominal type（原来嵌在 withTimeout<T> 里
+/// 的 GateState 编不过）。只在 MainActor 上碰（HostChannel 全类 @MainActor，
+/// withTimeout 内的 settle 与两个 Task 都钉在 MainActor 上），不用另加锁。
+private final class TimeoutGateState<T>: @unchecked Sendable {
+    var done = false
+    var cont: CheckedContinuation<T, Error>?
+    var opTask: Task<Void, Never>?
+    var timerTask: Task<Void, Never>?
 }
 
 /// WebKit 回调的一次性盒子（F5）：取消/超时/回调三方竞争，只认第一次

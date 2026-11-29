@@ -1628,7 +1628,9 @@ final class LoopbackProxyServer: NSObject {
     private func refreshUpstreamIfNeeded(for mapping: ProxyMapping) async -> URL? {
         guard let handler = refreshHandler else { return nil }
         // F21：nil 序号只对播单/变体有效；分片/MAP 无序号时拒绝刷新。
-        let sequence = segmentMediaSequence[mapping.token]
+        // G1：读也持锁——recordSegmentSequence 在 withLock 里写，并发读写
+        // Dictionary 会 crash。
+        let sequence = stateLock.withLock { segmentMediaSequence[mapping.token] }
         if sequence == nil, mapping.kind == .segment || mapping.kind == .map {
             return nil
         }

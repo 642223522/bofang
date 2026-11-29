@@ -83,6 +83,27 @@ final class Downloader: ObservableObject {
         return NetConstants.mergeHeaders(base: base, overrides: line.headers ?? [:])
     }
 
+    /// 按目标 URL 派生下载请求头（C-P1d）：Cookie / Authorization 是凭据头，
+    /// 只发给播单原站（downloadHLS 的入站 URL 那个 host）；播单里指到的
+    /// 其它 host（分片/变体播单常在别的 CDN 上）只拿 Referer/UA 与其它
+    /// 模块头。line.cookie 是请求头字符串、没有 domain/path 元数据，
+    /// “匹配”只能按原站 host 认（精确 host，不含子域——没有元数据支撑
+    /// 放宽到子域）；放宽等于把凭据交给播单内容指定的任意 host。
+    /// 播放时分片本来就不带凭据（AVPlayer 直接拉，拦截器只管播单/key），
+    /// 所以收紧不影响能播的站下不下来。
+    /// 其余模块头（Referer 等）原样透传：播单来自模块自己信任的源，
+    /// Referer 是 CDN 常要的校验项；凭据类只认 Cookie / Authorization。
+    /// 纯函数，不碰任何状态——nonisolated。
+    nonisolated static func scopedHeaders(_ headers: [String: String]?, for target: URL, origin: URL) -> [String: String]? {
+        guard let headers, !headers.isEmpty else { return headers }
+        guard target.host?.lowercased() != origin.host?.lowercased() else { return headers }
+        var scoped = headers
+        for key in headers.keys where key.lowercased() == "cookie" || key.lowercased() == "authorization" {
+            scoped.removeValue(forKey: key)
+        }
+        return scoped
+    }
+
     // MARK: - HLS：抓 m3u8，分片逐个下载拼成单个文件
 
     /// 登记一次在途取数并等它（F43）：delete() 取消登记的句柄即取消这次
@@ -97,6 +118,14 @@ final class Downloader: ObservableObject {
         } onCancel: {
             task.cancel()
         }
+    }
+
+    /// post-await 屏障（C-F43）：每次 awaitCancellable 回来后、解析/写盘/发下一个
+    /// 请求之前都查一次——取消与取数竞速时，取数可能恰好在取消前完成并返回数据，
+    /// 不查就直接写盘了。Task 取消与墓碑双查：外层任务取消走前者，delete() 走后者。
+    private func checkNotCancelled(id: UUID) throws {
+        try Task.checkCancellation()
+        guard !cancelledTaskIds.contains(id) else { throw CancellationError() }
     }
 
     /// 抓 m3u8，解析分片 URL（相对转绝对），逐个下载拼成单个 .ts（或 .mp4）存到
@@ -117,6 +146,8 @@ final class Downloader: ObservableObject {
                 guard let self else { throw CancellationError() }
                 return try await self.resolveMediaPlaylist(from: url, headers: headers)
             })
+            // C-F43：post-await 屏障——取数恰好在取消前完成时，不解析、不建文件。
+            try checkNotCancelled(id: id)
             let (segments, initURL) = try parsePlaylist(playlistURL, text: playlistText)
             guard !segments.isEmpty else {
                 throw DownloadError.emptyPlaylist
@@ -130,10 +161,15 @@ final class Downloader: ObservableObject {
             defer { try? handle.close() }
             var done = 0
             if let initURL {
+                // C-P1d：init 分片按目标 URL 派生头——跨站时不带凭据头。
+                // 6.2：原站按重定向后的媒体播单 URL 认（playlistURL），分片按它解析，
+                // 入口 url 302 到别的 host 时凭据不能跟着入口走。
                 let initData = try await awaitCancellable(id: id, task: Task { [weak self] in
                     guard let self else { throw CancellationError() }
-                    return try await self.fetchData(from: initURL, headers: headers)
+                    return try await self.fetchData(from: initURL, headers: Self.scopedHeaders(headers, for: initURL, origin: playlistURL))
                 })
+                // C-F43：post-await 屏障——取数恰好在取消前完成时，不写盘。
+                try checkNotCancelled(id: id)
                 try handle.write(contentsOf: initData)
             }
             for segment in segments {
@@ -142,10 +178,15 @@ final class Downloader: ObservableObject {
                 // F43：delete() 还会直接取消在途的那一次 fetch（见
                 // awaitCancellable），不必等它 30 秒预算跑完。
                 guard !cancelledTaskIds.contains(id) else { throw CancellationError() }
+                // C-P1d：分片按目标 URL 派生头——跨站时不带凭据头。
+                // 6.2：原站按重定向后的媒体播单 URL 认（playlistURL），与 :167 同理。
                 let data = try await awaitCancellable(id: id, task: Task { [weak self] in
                     guard let self else { throw CancellationError() }
-                    return try await self.fetchData(from: segment, headers: headers)
+                    return try await self.fetchData(from: segment, headers: Self.scopedHeaders(headers, for: segment, origin: playlistURL))
                 })
+                // C-F43：post-await 屏障——取数恰好在取消前完成时，不写盘；
+                // 下一次循环顶的墓碑检查拦不住本次写盘（写在检查之前）。
+                try checkNotCancelled(id: id)
                 try handle.write(contentsOf: data)
                 done += 1
                 updateTask(id: id) { $0.progress = Double(done) / Double(segments.count) }
@@ -188,7 +229,10 @@ final class Downloader: ObservableObject {
         guard let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) else {
             return (finalURL, text)
         }
-        return try await fetchTextAndFinalURL(from: best.url, headers: headers)
+        // C-P1d：变体播单按目标 URL 派生头——跨站时不带凭据头。
+        // 6.2：原站按 master 取回后的最终 URL 认（finalURL），变体地址按它解析，
+        // 入口 url 302 到别的 host 时凭据不能跟着入口走。
+        return try await fetchTextAndFinalURL(from: best.url, headers: Self.scopedHeaders(headers, for: best.url, origin: finalURL))
     }
 
     private func parseVariants(_ text: String, base: URL) -> [(bandwidth: Int, url: URL)] {
