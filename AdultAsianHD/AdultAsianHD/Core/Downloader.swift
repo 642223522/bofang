@@ -42,6 +42,11 @@ final class Downloader: ObservableObject {
     /// HLS 没有底层 downloadTask：取消靠取消墓碑（见 cancelledTaskIds），
     /// 分片循环每次取分片前查墓碑，取消后不再拉新分片。
     private var inFlightBoxes: [UUID: DownloadRaceBox] = [:]
+    /// 在途 HLS 取数取消句柄（F43）：taskId → 取消当前那一次 fetch 的闭包。
+    /// delete() 调它取消在途的 DiagnosticHTTPClient.data() 请求（播单/init/
+    /// 分片任一在途），不必等它 30 秒预算跑完；墓碑仍在，作第二道防线
+    /// （取消与取数竞速时）。取数结束（正常/失败/取消）时 defer 注销。
+    private var inFlightHLSCancels: [UUID: () -> Void] = [:]
     /// 已取消的任务 id 墓碑（item 9）：delete() 写入；下载完成路径（MP4 落盘后 /
     /// HLS 拼完后）查到墓碑就删文件、不标完成；外层函数退出时 defer 清掉，
     /// 不长期占内存。墓碑只防“取消与落盘竞速”的窗口，不当永久黑名单。
@@ -54,7 +59,45 @@ final class Downloader: ObservableObject {
         return dir
     }
 
+    // MARK: - 下载请求头（F42，与播放同款构造）
+
+    /// 下载用的请求头：与播放的 interceptedHeaders（Playback.swift）同款
+    /// 构造——iPhone UA + Referer（线 referer，缺失时用帖页 itemLink 兜底）
+    /// + Cookie（line.cookie），再与模块自定义头合并（模块的为准，
+    /// NetConstants.mergeHeaders 大小写不敏感合并）。
+    /// 旧的下载调用点只拼 line.headers + line.referer：缺 line.cookie（凭据头
+    /// 没带去，要 Cookie 的站下不下来），且没帖页兜底。调用方改成调这个
+    /// helper 即可（DetailView.downloadCurrent 不在本轮文件内，跟进见
+    /// 报告；helper 本身已就绪，行为与播放的头完全一致）。
+    /// 纯函数，不碰任何状态——nonisolated，任何执行上下文都能调。
+    nonisolated static func downloadHeaders(for line: PlayLine, itemLink: String?) -> [String: String] {
+        var base: [String: String] = ["User-Agent": NetConstants.iPhoneUserAgent]
+        if let referer = line.referer, !referer.isEmpty {
+            base["Referer"] = referer
+        } else if let referer = itemLink, !referer.isEmpty {
+            base["Referer"] = referer
+        }
+        if let cookie = line.cookie, !cookie.isEmpty {
+            base["Cookie"] = cookie
+        }
+        return NetConstants.mergeHeaders(base: base, overrides: line.headers ?? [:])
+    }
+
     // MARK: - HLS：抓 m3u8，分片逐个下载拼成单个文件
+
+    /// 登记一次在途取数并等它（F43）：delete() 取消登记的句柄即取消这次
+    /// 取数；外层任务取消时也取消内层任务（withTaskCancellationHandler）。
+    /// 注册与等它之间没有挂起点（都在 MainActor 上同步跑完），delete()
+    /// 不会卡进“任务已建、句柄未登记”的窗口。
+    private func awaitCancellable<T>(id: UUID, task: Task<T, Error>) async throws -> T {
+        inFlightHLSCancels[id] = { task.cancel() }
+        defer { inFlightHLSCancels.removeValue(forKey: id) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
 
     /// 抓 m3u8，解析分片 URL（相对转绝对），逐个下载拼成单个 .ts（或 .mp4）存到
     /// Documents/Downloads/。进度按已下载分片数算；失败留错误信息。
@@ -69,7 +112,11 @@ final class Downloader: ObservableObject {
         // destURL 放 do 外面：失败时 catch 里要删残文件（P1-8）。
         var destURL: URL?
         do {
-            let (playlistURL, playlistText) = try await resolveMediaPlaylist(from: url, headers: headers)
+            // F43：播单取数也在途可取消（delete() 取消在途的那一次 fetch）。
+            let (playlistURL, playlistText) = try await awaitCancellable(id: id, task: Task { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.resolveMediaPlaylist(from: url, headers: headers)
+            })
             let (segments, initURL) = try parsePlaylist(playlistURL, text: playlistText)
             guard !segments.isEmpty else {
                 throw DownloadError.emptyPlaylist
@@ -83,14 +130,22 @@ final class Downloader: ObservableObject {
             defer { try? handle.close() }
             var done = 0
             if let initURL {
-                let initData = try await fetchData(from: initURL, headers: headers)
+                let initData = try await awaitCancellable(id: id, task: Task { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    return try await self.fetchData(from: initURL, headers: headers)
+                })
                 try handle.write(contentsOf: initData)
             }
             for segment in segments {
                 // item 9：在途取消——delete() 置了墓碑就停，不再拉新分片；
                 // 已在途的那一次 fetchData 回来后循环顶也会查到墓碑。
+                // F43：delete() 还会直接取消在途的那一次 fetch（见
+                // awaitCancellable），不必等它 30 秒预算跑完。
                 guard !cancelledTaskIds.contains(id) else { throw CancellationError() }
-                let data = try await fetchData(from: segment, headers: headers)
+                let data = try await awaitCancellable(id: id, task: Task { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    return try await self.fetchData(from: segment, headers: headers)
+                })
                 try handle.write(contentsOf: data)
                 done += 1
                 updateTask(id: id) { $0.progress = Double(done) / Double(segments.count) }
@@ -428,11 +483,17 @@ final class Downloader: ObservableObject {
     /// （P1-8：已落盘的文件一起删掉，不留孤儿文件。item 9：在途也能停了——
     /// MP4 的 DownloadRaceBox 句柄在 inFlightBoxes 里，finish(cancelTask:)
     /// 同步取消底层 downloadTask；HLS 置取消墓碑，分片循环下一次取分片前
-    /// 停下；取消与落盘竞速时完成路径查墓碑删文件、不标完成。）
+    /// 停下；取消与落盘竞速时完成路径查墓碑删文件、不标完成。F43：HLS 还
+    /// 多一步——在途的那一次 fetch（播单/init/分片）当场取消，不必等它
+    /// 30 秒预算跑完；墓碑仍在，作第二道防线。）
     func delete(_ task: DownloadTask) {
         // item 9：先置墓碑、再取消句柄——墓碑在先保证取消与落盘的竞速窗口
         // 里完成路径一定能看到取消（box.finish 抢不到提交权时墓碑兜底）。
         cancelledTaskIds.insert(task.id)
+        // F43：在途 HLS 取数当场取消（播单/init/分片任一在途）。
+        if let cancel = inFlightHLSCancels.removeValue(forKey: task.id) {
+            cancel()
+        }
         if let box = inFlightBoxes.removeValue(forKey: task.id) {
             // 提交进行中（commitClaimed）时 finish 返回 false、不取消任务——
             // 文件已在落盘，墓碑会让 downloadMP4 的完成路径把它删掉。

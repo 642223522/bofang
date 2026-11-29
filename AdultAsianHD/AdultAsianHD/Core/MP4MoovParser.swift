@@ -12,15 +12,17 @@ enum MP4MoovParser {
     /// 完整范围，调用方按需 Range 取完整 moov。
     /// 返回 nil = 头里没找到 moov（moov 在文件尾、或头不够长、
     /// 或 box 尺寸异常）——调用方只留头，不阻塞起播。
-    static func moovRange(in head: Data) -> Range<Int>? {
+    static func moovRange(in head: Data, fileLength: Int? = nil) -> Range<Int>? {
         var offset = 0
         while offset + 8 <= head.count {
             var size = Int(u32(head, at: offset) ?? 0)
             let type = boxType(head, at: offset)
             var headerSize = 8
             if size == 1 {
-                // 64 位 largesize。
-                guard let large = u64(head, at: offset + 8) else { return nil }
+                // 64 位 largesize。F41：UInt64 → Int 必须先验（> Int.max
+                // 的 largesize 直接 trap）；offset + size 也用 checked 加法
+                // ——损坏文件里 size 接近 Int.max 时 offset + size 会溢出 trap。
+                guard let large = u64(head, at: offset + 8), large <= UInt64(Int.max) else { return nil }
                 size = Int(large)
                 headerSize = 16
             } else if size == 0 {
@@ -29,19 +31,28 @@ enum MP4MoovParser {
             }
             if type == "moov" {
                 guard size >= headerSize else { return nil }
-                return offset..<(offset + size)
+                let end = offset.addingReportingOverflow(size)
+                guard !end.overflow else { return nil }
+                // F41：已知文件长时 moov 不能伸出文件尾（moov 超出 head 是
+                // 正常的，超出文件是不可能的——损坏文件才这样）。
+                if let fileLength, end.partialValue > fileLength { return nil }
+                return offset..<end.partialValue
             }
             guard size >= headerSize else { return nil }
-            offset += size
+            let next = offset.addingReportingOverflow(size)
+            guard !next.overflow else { return nil }
+            offset = next.partialValue
         }
         return nil
     }
 
     /// moov box 内第一个关键帧样本的文件字节范围。
     /// moov: moov box 的完整字节（含 box 头）。
+    /// fileLength: 已知文件总长时传（头响应的 Content-Length / Content-Range；
+    /// 不知道就传 nil，跳过文件长校验）。已知时样本范围必须落在文件内。
     /// 返回 nil = 解析失败（无视频轨/无 stbl/表损坏）——调用方只预取 moov，
     /// 不阻塞起播。无 stss 的轨全是关键帧，取第 1 个样本。
-    static func firstKeyframeRange(in moov: Data) -> Range<Int>? {
+    static func firstKeyframeRange(in moov: Data, fileLength: Int? = nil) -> Range<Int>? {
         // moov 不足 8 字节时 8..<moov.count 会 trap——先挡掉。
         guard moov.count >= 8 else { return nil }
         // moov → trak（视频轨）→ mdia → minf → stbl。
@@ -50,14 +61,14 @@ enum MP4MoovParser {
             guard isVideoTrack(moov, mdia: mdia) else { continue }
             guard let minf = childBoxes(of: moov, range: mdia, type: "minf").first,
                   let stbl = childBoxes(of: moov, range: minf, type: "stbl").first else { continue }
-            return firstKeyframeRange(in: moov, stbl: stbl)
+            return firstKeyframeRange(in: moov, stbl: stbl, fileLength: fileLength)
         }
         return nil
     }
 
     // MARK: - stbl 解析
 
-    private static func firstKeyframeRange(in data: Data, stbl: Range<Int>) -> Range<Int>? {
+    private static func firstKeyframeRange(in data: Data, stbl: Range<Int>, fileLength: Int? = nil) -> Range<Int>? {
         let stss = childBoxes(of: data, range: stbl, type: "stss").first
         let stsz = childBoxes(of: data, range: stbl, type: "stsz").first
         let stsc = childBoxes(of: data, range: stbl, type: "stsc").first
@@ -66,6 +77,11 @@ enum MP4MoovParser {
         guard let stsz, let stsc else { return nil }
         guard let chunkOffsets = chunkOffsets(in: data, stco: stco, co64: co64),
               !chunkOffsets.isEmpty else { return nil }
+        // F41：已知文件长时所有 chunk 偏移必须落在文件内（chunk 偏移是文件
+        // 偏移，指向文件外的就是损坏表；不等算出样本范围再挡）。
+        if let fileLength {
+            guard chunkOffsets.allSatisfy({ $0 >= 0 && $0 < fileLength }) else { return nil }
+        }
         // 首个关键帧样本号（1-based）：stss 首条；无 stss = 全是关键帧，取 1。
         var firstKeySample = 1
         if let stss {
@@ -85,25 +101,44 @@ enum MP4MoovParser {
             let nextFirst = (i + 1 < entries.count) ? entries[i + 1].firstChunk : chunkOffsets.count + 1
             let chunkCount = nextFirst - entry.firstChunk
             guard chunkCount > 0, entry.samplesPerChunk > 0 else { return nil }
-            let samplesInEntry = chunkCount * entry.samplesPerChunk
-            if firstKeySample < sampleCursor + samplesInEntry {
+            // F41：chunkCount 与 samplesPerChunk 都来自 u32（各 ≤ 42 亿），
+            // 相乘可超 Int.max——checked 乘法，溢出按损坏处理。
+            let mul = chunkCount.multipliedReportingOverflow(by: entry.samplesPerChunk)
+            guard !mul.overflow else { return nil }
+            let samplesInEntry = mul.partialValue
+            let cursorEnd = sampleCursor.addingReportingOverflow(samplesInEntry)
+            guard !cursorEnd.overflow else { return nil }
+            if firstKeySample < cursorEnd.partialValue {
                 let offsetInEntry = firstKeySample - sampleCursor
                 let chunkIndex = entry.firstChunk + offsetInEntry / entry.samplesPerChunk
                 let sampleIndexInChunk = offsetInEntry % entry.samplesPerChunk
                 guard chunkIndex >= 1, chunkIndex <= chunkOffsets.count else { return nil }
                 // 该 chunk 的首个样本号。
-                let firstSampleOfChunk = sampleCursor + (chunkIndex - entry.firstChunk) * entry.samplesPerChunk
+                let chunkMul = (chunkIndex - entry.firstChunk).multipliedReportingOverflow(by: entry.samplesPerChunk)
+                guard !chunkMul.overflow else { return nil }
+                let firstSample = sampleCursor.addingReportingOverflow(chunkMul.partialValue)
+                guard !firstSample.overflow else { return nil }
+                let firstSampleOfChunk = firstSample.partialValue
+                let lastSample = firstSampleOfChunk.addingReportingOverflow(sampleIndexInChunk)
                 guard firstSampleOfChunk >= 1,
-                      firstSampleOfChunk + sampleIndexInChunk <= sampleSizes.count else { return nil }
+                      !lastSample.overflow, lastSample.partialValue <= sampleSizes.count else { return nil }
                 var sampleOffset = chunkOffsets[chunkIndex - 1]
                 for s in 0..<sampleIndexInChunk {
-                    sampleOffset += sampleSizes[firstSampleOfChunk - 1 + s]
+                    let add = sampleOffset.addingReportingOverflow(sampleSizes[firstSampleOfChunk - 1 + s])
+                    guard !add.overflow else { return nil }
+                    sampleOffset = add.partialValue
                 }
                 let sampleSize = sampleSizes[firstKeySample - 1]
                 guard sampleSize > 0 else { return nil }
-                return sampleOffset..<(sampleOffset + sampleSize)
+                let sampleEnd = sampleOffset.addingReportingOverflow(sampleSize)
+                guard !sampleEnd.overflow else { return nil }
+                // F41：已知文件长时样本范围必须落在文件内。
+                if let fileLength, sampleEnd.partialValue > fileLength { return nil }
+                return sampleOffset..<sampleEnd.partialValue
             }
-            sampleCursor += samplesInEntry
+            let nextCursor = sampleCursor.addingReportingOverflow(samplesInEntry)
+            guard !nextCursor.overflow else { return nil }
+            sampleCursor = nextCursor.partialValue
         }
         return nil
     }
@@ -137,11 +172,13 @@ enum MP4MoovParser {
     }
 
     /// chunk 偏移表：stco（32 位）或 co64（64 位），有其一即可。
+    /// 表长上限 200 万（F41，与 stsz 同款——超了按损坏处理，不为损坏
+    /// 文件分配巨表）。
     private static func chunkOffsets(in data: Data, stco: Range<Int>?, co64: Range<Int>?) -> [Int]? {
         if let stco {
             guard stco.count >= 8,
                   let count = u32(data, at: stco.lowerBound + 4),
-                  count > 0, stco.count >= 8 + Int(count) * 4 else { return nil }
+                  count > 0, count <= 2_000_000, stco.count >= 8 + Int(count) * 4 else { return nil }
             var out: [Int] = []
             out.reserveCapacity(Int(count))
             for i in 0..<Int(count) {
@@ -153,27 +190,35 @@ enum MP4MoovParser {
         guard let co64,
               co64.count >= 8,
               let count = u32(data, at: co64.lowerBound + 4),
-              count > 0, co64.count >= 8 + Int(count) * 8 else { return nil }
+              count > 0, count <= 2_000_000, co64.count >= 8 + Int(count) * 8 else { return nil }
         var out: [Int] = []
         out.reserveCapacity(Int(count))
         for i in 0..<Int(count) {
-            guard let offset = u64(data, at: co64.lowerBound + 8 + i * 8) else { return nil }
+            // F41：co64 是 UInt64，> Int.max 的偏移直接 trap——先验再转。
+            guard let offset = u64(data, at: co64.lowerBound + 8 + i * 8),
+                  offset <= UInt64(Int.max) else { return nil }
             out.append(Int(offset))
         }
         return out
     }
 
     /// stsc 样本→chunk 表：每项（first_chunk, samples_per_chunk, sample_description_index）。
+    /// 表长上限 200 万（F41，与 stsz 同款）。表项必须严格递增（first_chunk
+    /// 是 1-based 的 chunk 号，按 chunk 顺序排）且 samples_per_chunk ≥ 1——
+    /// 乱序/0 起始/0 样本的表是损坏表（旧代码在循环里算 chunkCount ≤ 0
+    /// 才挡，提前挡更干净，且不改变任何合法文件的结果）。
     private static func sampleToChunkEntries(in data: Data, stsc: Range<Int>) -> [(firstChunk: Int, samplesPerChunk: Int)]? {
         guard stsc.count >= 8,
               let count = u32(data, at: stsc.lowerBound + 4),
-              count > 0, stsc.count >= 8 + Int(count) * 12 else { return nil }
+              count > 0, count <= 2_000_000, stsc.count >= 8 + Int(count) * 12 else { return nil }
         var out: [(firstChunk: Int, samplesPerChunk: Int)] = []
         out.reserveCapacity(Int(count))
         for i in 0..<Int(count) {
             let base = stsc.lowerBound + 8 + i * 12
             guard let firstChunk = u32(data, at: base),
-                  let samplesPerChunk = u32(data, at: base + 4) else { return nil }
+                  let samplesPerChunk = u32(data, at: base + 4),
+                  firstChunk >= 1, samplesPerChunk >= 1,
+                  out.isEmpty || Int(firstChunk) > out[out.count - 1].firstChunk else { return nil }
             out.append((Int(firstChunk), Int(samplesPerChunk)))
         }
         return out
@@ -198,7 +243,10 @@ enum MP4MoovParser {
             var size = Int(u32(data, at: offset) ?? 0)
             var headerSize = 8
             if size == 1 {
+                // F41：largesize 同 moovRange——先验 UInt64 ≤ Int.max 再转，
+                // offset + size 用 checked 加法。
                 guard let large = u64(data, at: offset + 8),
+                      large <= UInt64(Int.max),
                       offset + 16 <= range.upperBound else { break }
                 size = Int(large)
                 headerSize = 16
@@ -206,14 +254,16 @@ enum MP4MoovParser {
                 // box 到父范围尾。
                 size = range.upperBound - offset
             }
-            guard size >= headerSize,
-                  offset + size <= data.count,
-                  offset + size <= range.upperBound else { break }
+            guard size >= headerSize else { break }
+            let end = offset.addingReportingOverflow(size)
+            guard !end.overflow,
+                  end.partialValue <= data.count,
+                  end.partialValue <= range.upperBound else { break }
             let t = boxType(data, at: offset)
             if type == nil || t == type {
-                out.append((offset + headerSize)..<(offset + size))
+                out.append((offset + headerSize)..<end.partialValue)
             }
-            offset += size
+            offset = end.partialValue
         }
         return out
     }

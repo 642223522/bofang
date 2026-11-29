@@ -24,6 +24,10 @@ import Foundation
 /// - 上限 50/scope，LRU 淘汰（淘汰最久没用过的；常用 session 不会被一波
 ///   一次性 Set-Cookie 顶掉——FIFO 会。满了不是静默丢：淘汰的是最旧的，
 ///   且 DEBUG 下打一条日志）。
+/// - 过期键同样 50/scope 上限（F28，FIFO 淘汰最旧的；淘汰时同身份的仓
+///   cookie 一并清掉，不复活；集合空了就把该 scope 摘掉）。
+/// - seed() 同名不同 path/domain 的 cookie 都保留，按路径特异性排序
+///   （F29：长 path 在前，再按域长）；只有同 name+domain+path 才去重。
 /// - URLSession 路径（分支 3）本轮不动：它有自己的共享 cookie 仓，
 ///   与这个仓互不相通（见下面两个未决点）。
 ///
@@ -44,6 +48,9 @@ final class ModuleCookieStore: @unchecked Sendable {
 
     /// 每个 scope 最多存多少条 cookie。
     static let maxCookiesPerScope = 50
+    /// 每个 scope 最多存多少条过期键（F28：与 cookie 上限同款 50，
+    /// FIFO 淘汰最旧的；不设上限会随服务端删 cookie 的动作无限长）。
+    static let maxExpiredKeysPerScope = 50
 
     private struct StoredCookie {
         let cookie: HTTPCookie
@@ -61,17 +68,22 @@ final class ModuleCookieStore: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    /// scope → 身份键 → cookie。身份键 = name|归一化 domain|hostOnly|path。
+    /// scope → 身份键 → cookie。身份键 = name|归一化 domain|path（F27：
+    /// 不含 hostOnly——host-only 与 domain 版同名 cookie 是同一条身份，
+    /// hostOnly 只当匹配属性用；含 hostOnly 时两者共存，seed() 可能挑到
+    /// 旧的那条）。
     private var cookiesByScope: [String: [String: StoredCookie]] = [:]
     /// scope → 身份键的 LRU 顺序（最旧在前、最近用过在后）。
     private var lruOrderByScope: [String: [String]] = [:]
     /// scope → 过期范围键集合。
     private var expiredKeysByScope: [String: Set<ExpiredKey>] = [:]
+    /// scope → 过期键的插入顺序（最旧在前；F28 上限淘汰用）。
+    private var expiredOrderByScope: [String: [ExpiredKey]] = [:]
 
     private init() {}
 
-    private static func identityKey(name: String, domain: String, hostOnly: Bool, path: String) -> String {
-        "\(name)|\(normalizedDomain(domain))|\(hostOnly ? 1 : 0)|\(path)"
+    private static func identityKey(name: String, domain: String, path: String) -> String {
+        "\(name)|\(normalizedDomain(domain))|\(path)"
     }
 
     private static func normalizedDomain(_ domain: String) -> String {
@@ -107,15 +119,42 @@ final class ModuleCookieStore: @unchecked Sendable {
         }
         var added: [(name: String, value: String)] = []
         var touchedKeys: [String] = []
+        // F29：同名不同 path/domain 的 cookie 是不同的身份，都保留——
+        // 先按 LRU 顺序收集候选（请求头里已有的同名 cookie 优先：头里
+        // 的 pair 不带 domain/path，无法比特异性，整名跳过），再把同名
+        // 的按路径特异性排（长 path 在前，再按域长；RFC 6265 §5.4 的
+        // 顺序，服务端先取最具体的）。只有同 name+domain+path 才去重
+        // （身份键已保证仓里没有这种重复）。
+        struct Candidate { let key: String; let name: String; let value: String; let path: String; let domain: String }
+        var candidates: [Candidate] = []
         for key in order {
             guard let entry = entries[key] else { continue }
             let cookie = entry.cookie
             if existingNames.contains(cookie.name) { continue }
             if !DoHFallbackClient.cookieMatches(cookie: cookie, hostOnly: entry.hostOnly, url: url) { continue }
             if Self.isExpired(name: cookie.name, domain: cookie.domain, hostOnly: entry.hostOnly, path: cookie.path, expired: expired) { continue }
-            added.append((cookie.name, cookie.value))
-            existingNames.insert(cookie.name)
-            touchedKeys.append(key)
+            candidates.append(Candidate(key: key, name: cookie.name, value: cookie.value, path: cookie.path, domain: cookie.domain))
+        }
+        // 按名分组（组间保持 LRU 首次出现顺序），组内按特异性排。
+        var groups: [(name: String, items: [Candidate])] = []
+        var groupIndex: [String: Int] = [:]
+        for candidate in candidates {
+            if let idx = groupIndex[candidate.name] {
+                groups[idx].items.append(candidate)
+            } else {
+                groupIndex[candidate.name] = groups.count
+                groups.append((name: candidate.name, items: [candidate]))
+            }
+        }
+        for group in groups {
+            let sorted = group.items.sorted {
+                if $0.path.count != $1.path.count { return $0.path.count > $1.path.count }
+                return $0.domain.count > $1.domain.count
+            }
+            for item in sorted {
+                added.append((item.name, item.value))
+                touchedKeys.append(item.key)
+            }
         }
         guard !added.isEmpty else { return request }
         // LRU：被播种即被使用，移到最近端（锁外批量做，一次锁）。
@@ -131,18 +170,37 @@ final class ModuleCookieStore: @unchecked Sendable {
     /// scope 为 nil/空时不记（调用方没传 scope，如探针）。
     func note(cookie: HTTPCookie, hostOnly: Bool, scope: String?) {
         guard let scope, !scope.isEmpty else { return }
-        let key = Self.identityKey(name: cookie.name, domain: cookie.domain, hostOnly: hostOnly, path: cookie.path)
+        // F27：身份键不含 hostOnly——同一 name/domain/path 的新值直接覆盖
+        // 旧值，无论旧值是 host-only 还是 domain 版（不再共存）。
+        let key = Self.identityKey(name: cookie.name, domain: cookie.domain, path: cookie.path)
         let expiredKey = ExpiredKey(name: cookie.name, domain: Self.normalizedDomain(cookie.domain), hostOnly: hostOnly, path: cookie.path)
         lock.lock()
         defer { lock.unlock() }
         if let exp = cookie.expiresDate, exp <= Date() {
             cookiesByScope[scope]?.removeValue(forKey: key)
             lruOrderByScope[scope]?.removeAll { $0 == key }
-            expiredKeysByScope[scope, default: []].insert(expiredKey)
+            // F28：过期键也有上限（50/scope，FIFO 淘汰最旧的）+ 记插入顺序；
+            // 淘汰过期键时顺带删掉同身份的仓 cookie——过期键没了绝不能让
+            // 旧 cookie 借机复活。
+            if expiredKeysByScope[scope, default: []].insert(expiredKey).inserted {
+                expiredOrderByScope[scope, default: []].append(expiredKey)
+            }
+            while (expiredOrderByScope[scope]?.count ?? 0) > Self.maxExpiredKeysPerScope,
+                  let oldest = expiredOrderByScope[scope]?.first {
+                expiredOrderByScope[scope]?.removeFirst()
+                expiredKeysByScope[scope]?.remove(oldest)
+                // 防御：同身份的仓 cookie 一并清掉，不给复活留口子。
+                let cookieKey = Self.identityKey(name: oldest.name, domain: oldest.domain, path: oldest.path)
+                cookiesByScope[scope]?.removeValue(forKey: cookieKey)
+                lruOrderByScope[scope]?.removeAll { $0 == cookieKey }
+            }
+            pruneEmptyExpiredScope(scope)
             return
         }
         cookiesByScope[scope, default: [:]][key] = StoredCookie(cookie: cookie, hostOnly: hostOnly)
         expiredKeysByScope[scope]?.remove(expiredKey)
+        expiredOrderByScope[scope]?.removeAll { $0 == expiredKey }
+        pruneEmptyExpiredScope(scope)
         // LRU：移到最近端；超上限淘汰最旧的。
         var order = lruOrderByScope[scope, default: []]
         order.removeAll { $0 == key }
@@ -155,6 +213,14 @@ final class ModuleCookieStore: @unchecked Sendable {
 #endif
         }
         lruOrderByScope[scope] = order
+    }
+
+    /// F28：过期键集合空了就把该 scope 的两张表都摘掉，不留空壳；
+    /// 只在已持 lock 时调（不自己加锁）。
+    private func pruneEmptyExpiredScope(_ scope: String) {
+        guard expiredKeysByScope[scope]?.isEmpty == true else { return }
+        expiredKeysByScope.removeValue(forKey: scope)
+        expiredOrderByScope.removeValue(forKey: scope)
     }
 
     /// 该 scope 存了几条（诊断用）。

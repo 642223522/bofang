@@ -102,6 +102,16 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 同一上游只铸一个 token（一次性 token 铁律：同 token 多次复用）。
     private var segmentProxy: LoopbackProxyServer?
     private var segmentProxyReady = false
+    /// F25：分片代理的单飞启动任务——并发 handle 共用一次启动 + 就绪等待，
+    /// 不再各建各的。建任务时赋值，启动完成后也不清（loader 生命周期内
+    /// 只启动一次；启动失败时 segmentProxyReady=false，segmentURL 按
+    /// host 分类决定回落）。
+    private var segmentProxyStartupTask: Task<Bool, Never>?
+    /// 按 host 的分类结果（与 hostSplitDecisions 同批写入）：segmentURL
+    /// 的 fail closed 回落用（干净 host 才直连）。
+    private var hostClassifications: [String: HostClass] = [:]
+    /// F26：线的 Cookie 只播进模块仓一次（首个入口 URL 定下来时）。
+    private var didSeedLineCookie = false
     /// item 5 B-tier：代理层 403 刷新回调（ViewModel 的 proxyRefreshHandler）。
     /// loader 只把它透传给自己建的分片代理（ensureSegmentProxyIfNeeded）。
     private let refreshHandler: ((URL, Int?) async -> URL?)?
@@ -205,10 +215,43 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private var originURL: URL?
 
     /// 记首个入口 URL（只记第一次；之后 fetch 不改锚点）。
+    /// F26：入口定下来时把线的 Cookie 播进模块仓（按 scope）——分片代理
+    /// 的上游请求走 DoH 时按 scope 播种，播单/密钥这些同源请求才能带上
+    /// 凭据；Cookie 只对入口 host 生效（hostOnly），不扩到 CDN。
+    /// 播种在锁外做（仓有自己的锁，不与 stateLock 交叠）。
     private func setOriginURLIfNeeded(_ url: URL) {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        if originURL == nil { originURL = url }
+        let isFirst = originURL == nil
+        if isFirst { originURL = url }
+        let shouldSeed = isFirst && !didSeedLineCookie
+        didSeedLineCookie = true
+        stateLock.unlock()
+        if shouldSeed, let host = url.host, !host.isEmpty,
+           let cookieHeader = allHeaders.first(where: { $0.key.lowercased() == "cookie" })?.value,
+           !cookieHeader.isEmpty,
+           let scope = cookieScope, !scope.isEmpty {
+            seedLineCookie(cookieHeader, host: host, scope: scope)
+        }
+    }
+
+    /// 把线 Cookie（"a=1; b=2"）按条解析成仓 cookie：域=入口 host、
+    /// path=/、hostOnly（只对入口 host 生效）。调用方请求头里的显式
+    /// Cookie 优先（仓只补没有的那个名，见 ModuleCookieStore.seed）。
+    private func seedLineCookie(_ cookieHeader: String, host: String, scope: String) {
+        for pair in cookieHeader.split(separator: ";") {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard kv.count == 2 else { continue }
+            let name = kv[0].trimmingCharacters(in: .whitespaces)
+            let value = kv[1].trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            guard let cookie = HTTPCookie(properties: [
+                .domain: host,
+                .path: "/",
+                .name: name,
+                .value: value,
+            ]) else { continue }
+            ModuleCookieStore.shared.note(cookie: cookie, hostOnly: true, scope: scope)
+        }
     }
 
     /// 与首个入口 URL 同源吗（scheme+host+端口全同）？
@@ -560,7 +603,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         rangeCache.store(url: url.absoluteString, range: 0..<headData.count, data: headData)
         if headHTTP.statusCode == 200 { return }
         // ② moov。
-        guard let moovRange = MP4MoovParser.moovRange(in: headData) else { return }
+        guard let moovRange = MP4MoovParser.moovRange(in: headData, fileLength: rangeCache.totalLength(for: url.absoluteString)) else { return }
         var moovData: Data
         if moovRange.upperBound <= headData.count {
             moovData = headData.subdata(in: moovRange)
@@ -573,7 +616,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             rangeCache.store(url: url.absoluteString, range: moovRange, data: data)
         }
         // ③ 首关键帧。
-        guard let keyRange = MP4MoovParser.firstKeyframeRange(in: moovData) else { return }
+        guard let keyRange = MP4MoovParser.firstKeyframeRange(in: moovData, fileLength: rangeCache.totalLength(for: url.absoluteString)) else { return }
         guard let (keyData, keyResponse) = try? await fetch(url: url, range: RequestedRange(offset: keyRange.lowerBound, length: keyRange.count), tier: .segment),
               let keyHTTP = keyResponse as? HTTPURLResponse,
               (200...299).contains(keyHTTP.statusCode) else { return }
@@ -729,97 +772,119 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 }
             }
         }
-        stateLock.lock()
-        let pending = hosts.filter { hostSplitDecisions[$0] == nil }
-        stateLock.unlock()
+        // F44：trivial 读锁改 withLock。
+        let pending: [String] = stateLock.withLock {
+            hosts.filter { hostSplitDecisions[$0] == nil }
+        }
         guard !pending.isEmpty else { return }
         // 只捕获 Sendable 值进 TaskGroup（self 是 NSObject，不进 @Sendable 闭包）。
         let scope = cookieScope
         let needsHeaders = needsProxyHeaders
         let oneTime = hasOneTimeToken
         let forced = forcedProxyHosts
-        let decided = await withTaskGroup(of: (String, Bool).self) { group in
+        let decided = await withTaskGroup(of: (String, HostClass, Bool).self) { group in
             for host in pending {
                 group.addTask {
                     let cls = await HostClassifier.shared.classify(host: host, scope: scope)
-                    return (host, Self.shouldProxyHost(host: host, classification: cls, needsProxyHeaders: needsHeaders, hasOneTimeToken: oneTime, forcedProxyHosts: forced))
+                    return (host, cls, Self.shouldProxyHost(host: host, classification: cls, needsProxyHeaders: needsHeaders, hasOneTimeToken: oneTime, forcedProxyHosts: forced))
                 }
             }
-            var out: [String: Bool] = [:]
-            for await (host, proxy) in group {
-                out[host] = proxy
+            var out: [String: (HostClass, Bool)] = [:]
+            for await (host, cls, proxy) in group {
+                out[host] = (cls, proxy)
             }
             return out
         }
-        stateLock.lock()
-        for (host, proxy) in decided {
-            hostSplitDecisions[host] = proxy
+        // F44：trivial 写锁改 withLock。判决与分类同批写（segmentURL 的
+        // fail closed 回落要同时读到两张表）。
+        stateLock.withLock {
+            for (host, result) in decided {
+                hostClassifications[host] = result.0
+                hostSplitDecisions[host] = result.1
+            }
         }
-        stateLock.unlock()
     }
 
-    /// 该 host 的分片走代理还是直连。只在 splitEnabled 时查表；
-    /// 未开 split 或表里没这 host → 直连（旧行为）。
-    private func shouldProxySegments(for host: String?) -> Bool {
-        guard splitEnabled, let host else { return false }
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return hostSplitDecisions[host.lowercased()] ?? false
-    }
-
-    /// 分片/MAP 的最终 URL：判代理且代理已就绪 → 回环 URL；否则绝对 https。
-    /// 代理没就绪时回落直连 + DEBUG 记一笔（不阻塞播单）。
+    /// 分片/MAP 的最终 URL：判代理且代理已就绪 → 回环 URL；否则按 host 分类
+    /// 决定（F25 fail closed）：
+    /// - 干净 host：直连（DNS 干净，直连安全）；
+    /// - 未知/毒 host：绝不静默直连——代理能铸回环地址就给回环地址
+    ///   （监听没好时连不上会快速失败、走梯子，绝不把分片送去系统 DNS）；
+    /// - 代理实例都不存在（启动两次都失败）时无回环地址可给，只能直连
+    ///   并记一笔（最后一招；真正要修的是代理启动失败本身）。
+    /// 分流表里没这 host：正常不应发生（computeHostSplitDecisions 在改写前
+    /// 已分类播单里全部 host）；真发生了记一笔再直连，不静默。
     private func segmentURL(for absolute: URL) -> URL {
-        guard shouldProxySegments(for: absolute.host) else { return absolute }
-        stateLock.lock()
-        let proxy = segmentProxy
-        let ready = segmentProxyReady
-        stateLock.unlock()
-        guard let proxy, ready, proxy.isReady,
-              let loopback = proxy.loopbackURL(for: absolute, kind: .segment) else {
+        guard splitEnabled, let host = absolute.host?.lowercased() else { return absolute }
+        // F44：读锁改 withLock，一次取齐判决 + 分类 + 代理状态。
+        let (proxyDecision, classification, proxy, ready) = stateLock.withLock {
+            (hostSplitDecisions[host], hostClassifications[host], segmentProxy, segmentProxyReady)
+        }
+        guard proxyDecision == true else {
 #if DEBUG
-            print("[HLSResourceLoader] segment proxy not ready, direct fallback host=\(absolute.host ?? "-")")
+            if proxyDecision == nil {
+                print("[HLSResourceLoader] segment host not classified, direct fallback host=\(host)")
+            }
 #endif
             return absolute
         }
-        return loopback
+        if let proxy, ready, proxy.isReady,
+           let loopback = proxy.loopbackURL(for: absolute, kind: .segment) {
+            return loopback
+        }
+        if classification == .clean {
+            return absolute
+        }
+        if let proxy, let loopback = proxy.loopbackURL(for: absolute, kind: .segment) {
+            return loopback
+        }
+#if DEBUG
+        print("[HLSResourceLoader] segment proxy unavailable for non-clean host, direct fallback host=\(host)")
+#endif
+        return absolute
     }
 
-    /// 分片代理的上游头：只发非凭据头（UA + Referer + 模块自定义非敏感头）。
-    /// 分片走代理是为了解决传输（DoH/毒 host），不是为了带头；
-    /// Cookie/Authorization 绝不发给第三方 CDN（isSensitiveHeader 的口径）。
+    /// 分片代理的上游头：全量透传（F26）——旧代码只发非凭据头（UA + Referer），
+    /// 但 needsProxyHeaders 恰恰是“这条线要凭据头才播”时才强制走代理，
+    /// blanket 剥掉等于把要头的原因也剥掉了。凭据跨源泄漏由代理层
+    /// 按源过滤（LoopbackProxyServer.upstreamHeaders：跨源上游跳过
+    /// Cookie/Authorization 等敏感头，同源才带），不在这里先剥。
     private func proxyHeadersForSegments() -> [String: String] {
-        allHeaders.filter { !NetConstants.isSensitiveHeader($0.key) }
+        allHeaders
     }
 
     /// 分片代理服务器：任一 host 判代理时建（只建一次；3 秒内没就绪就放弃，
     /// 判代理的段回落直连）。未开 split 或无 host 判代理时不建。
-    /// 并发 handle 里两个任务可能同时走到这里——建完后以锁内二次检查为准，
-    /// 只有锁里胜出的那个负责启动。
+    /// F25：启动是单飞共享任务——并发 handle 不再各建各的、也不再
+    /// “已有实例就直接返回”（旧代码 existing != nil 时连就绪都不等，
+    /// 改写时代理还没好就回落直连）。所有调用方都 await 同一个启动任务，
+    /// 只有它返回后改写才进行。一次启动失败（监听 3 秒没起来）时换一个
+    /// 新 server 再试一次（各 3 秒）；两次都失败才认命，segmentURL 按
+    /// host 分类决定回落（干净 host 直连，其余 fail closed）。
     private func ensureSegmentProxyIfNeeded() async {
         guard splitEnabled else { return }
-        stateLock.lock()
-        let needsProxy = hostSplitDecisions.values.contains(true)
-        let existing = segmentProxy
-        stateLock.unlock()
-        guard needsProxy else { return }
-        if existing != nil { return }
-        let server = LoopbackProxyServer(headers: proxyHeadersForSegments(), cookieScope: cookieScope, playlistCache: playlistCache, refreshHandler: refreshHandler)
-        stateLock.lock()
-        if segmentProxy == nil {
-            segmentProxy = server
+        let startupTask: Task<Bool, Never>? = stateLock.withLock {
+            guard hostSplitDecisions.values.contains(true) else { return nil }
+            if let existing = segmentProxyStartupTask { return existing }
+            let task = Task<Bool, Never> { [weak self] in
+                guard let self else { return false }
+                for _ in 0..<2 {
+                    let server = LoopbackProxyServer(headers: self.proxyHeadersForSegments(), cookieScope: self.cookieScope, playlistCache: self.playlistCache, refreshHandler: self.refreshHandler)
+                    self.stateLock.withLock { self.segmentProxy = server }
+                    server.start { _ in }
+                    if await server.waitUntilReady(timeout: 3) { return true }
+                }
+                return false
+            }
+            segmentProxyStartupTask = task
+            return task
         }
-        let current = segmentProxy
-        stateLock.unlock()
-        guard let current, current === server else { return }
-        server.start { _ in }
-        let ready = await server.waitUntilReady(timeout: 3)
-        stateLock.lock()
-        segmentProxyReady = ready
-        stateLock.unlock()
+        guard let startupTask else { return }
+        let ready = await startupTask.value
+        stateLock.withLock { segmentProxyReady = ready }
         if !ready {
 #if DEBUG
-            print("[HLSResourceLoader] segment proxy not ready in 3s, proxy segments fall back to direct")
+            print("[HLSResourceLoader] segment proxy not ready after 2 attempts, proxy segments fail closed (see segmentURL)")
 #endif
         }
     }

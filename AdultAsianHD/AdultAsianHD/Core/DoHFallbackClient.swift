@@ -248,6 +248,9 @@ final class DoHFallbackClient: @unchecked Sendable {
         preferredHosts.removeAll()
         preferredRevision.removeAll()
         lock.unlock()
+        // F13：分类器缓存也清掉——换网后旧网的 clean/poisoned 结论失效，
+        // 否则新网仍沿用旧分类。锁外调用，避免与分类器锁形成锁序。
+        HostClassifier.shared.resetForNetworkChange()
     }
 
     func isDoHPreferred(for host: String?) -> Bool {

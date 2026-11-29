@@ -165,22 +165,34 @@ private final class HostChannel {
     private var generation = 0
     /// single-flight：在途的同 GET（同 URL+方法+头+体）合并成一次。
     private var inFlight: [String: (id: UUID, task: Task<WebFetchResult, Error>)] = [:]
+    /// single-flight 等候计数（F8）：同 key 有几个调用方在等共享任务；
+    /// 最后一个等候者取消时才取消共享任务（还有人在等就继续跑）。
+    private var inFlightWaiters: [String: Int] = [:]
     /// 熔断截止时间（通道级失败后 60 秒内直接报 unavailable）。
     private var unavailableUntil: Date?
+    /// 通道已拆（F6）：teardown 后为 true，后续取页直接报 unavailable，
+    /// 不再用已拆的 WebView；等候队列被 teardown 放行后也撞这道检查退出。
+    private var isClosed = false
     /// 并发门：在途取页数 + 等候队列（见 acquireFetchSlot 的注释）。
     private var runningFetches = 0
-    private var fetchWaiters: [CheckedContinuation<Void, Never>] = []
+    private var fetchWaiters: [FetchWaiter] = []
     /// 导航互斥锁：navigate-and-read 会改 WebView 的当前页，同一 host
     /// 一次只许一个导航（否则两个取页互相把对方的页顶掉）。
     private var navLocked = false
-    private var navWaiters: [CheckedContinuation<Void, Never>] = []
+    private var navWaiters: [NavWaiter] = []
     /// 待完成的导航（delegate 在 didFinish/didFail 里完成它；盒子装的是
     /// throwing continuation——withCheckedThrowingContinuation 的 cont
     /// 不能直接存成 Never 版，所以用 NavigationBox 转一手）。
     private var pendingNavigation: NavigationBox?
+    /// 待完成导航对应的 WKNavigation（F4：webView.load 的返回值；delegate
+    /// 回调带的对象与它不是同一只时，是超时后迟到的旧回调，直接丢弃）。
+    private var pendingNavigationID: WKNavigation?
     /// 最近一次主框响应的状态码/响应头（delegate 在 decidePolicyFor 里记）。
     private var lastResponseStatus: Int?
     private var lastResponseHeaders: [String: String] = [:]
+    /// 最近一次主框响应的最终 URL（F16：跟随重定向后；navigate-and-read
+    /// 的 finalURL 取它，不取请求的 URL）。
+    private var lastResponseURL: String?
     /// 最近一次主框响应是不是挑战（delegate 记；取页前/后判定用）。
     private var lastResponseWasChallenge = false
 
@@ -204,10 +216,17 @@ private final class HostChannel {
         if let until = unavailableUntil, Date() < until {
             throw WebFetchError.unavailable(host: host, retryAfter: until.timeIntervalSinceNow)
         }
+        // F6：通道已拆（LRU 淘汰/teardown 后）直接报，不再用已拆的 WebView。
+        if isClosed {
+            throw WebFetchError.unavailable(host: host, retryAfter: 0)
+        }
         // ⑦ single-flight：同一 GET 合并（POST/带体不合并——体不同结果可能不同）。
         let key = singleFlightKey(url: url, method: method, headers: headers, body: body)
         if method == "GET", let existing = inFlight[key] {
-            return try await existing.task.value
+            // F8：后来者只记一个等候数，不另起任务；取消时按等候数决定
+            // 是否取消共享任务（见 awaitSingleFlight）。
+            inFlightWaiters[key, default: 0] += 1
+            return try await awaitSingleFlight(key: key, task: existing.task)
         }
         let task = Task { [weak self] () async throws -> WebFetchResult in
             guard let self else { throw CancellationError() }
@@ -216,18 +235,51 @@ private final class HostChannel {
         if method == "GET" {
             let id = UUID()
             inFlight[key] = (id: id, task: task)
+            inFlightWaiters[key] = 1
             // 任务完成（无论成败）后摘掉登记——只摘自己这一条（id 对上才摘，
             // 防止后来的同 key 任务被前一个的清理误删）。
             Task { @MainActor [weak self] in
                 _ = try? await task.value
                 self?.removeInFlight(key: key, id: id)
             }
+            return try await awaitSingleFlight(key: key, task: task)
         }
         return try await task.value
     }
 
     private func removeInFlight(key: String, id: UUID) {
-        if inFlight[key]?.id == id { inFlight.removeValue(forKey: key) }
+        if inFlight[key]?.id == id {
+            inFlight.removeValue(forKey: key)
+            inFlightWaiters.removeValue(forKey: key)
+        }
+    }
+
+    /// 等一个 single-flight 共享任务（F8）：调用方取消时只减等候计数，
+    /// 最后一个等候者离开才取消共享任务（还有人在等就继续跑，不烧第二次）。
+    /// 共享任务完成后，已取消的等候者仍会收到结果——await 返回后补一次
+    /// checkCancellation，让它按取消退出而不是拿着结果继续走。
+    private func awaitSingleFlight(key: String, task: Task<WebFetchResult, Error>) async throws -> WebFetchResult {
+        let result = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { @MainActor in
+                self.singleFlightWaiterCancelled(key: key)
+            }
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    /// single-flight 等候者取消：计数减一；归零时共享任务没人要了，取消它
+    ///（它内部的 runFetch/withTimeout 会响应取消；清理 Task 随后摘登记）。
+    private func singleFlightWaiterCancelled(key: String) {
+        guard let count = inFlightWaiters[key] else { return }
+        if count <= 1 {
+            inFlightWaiters.removeValue(forKey: key)
+            inFlight[key]?.task.cancel()
+        } else {
+            inFlightWaiters[key] = count - 1
+        }
     }
 
     /// 实际取页：抖动 → 并发门 → 带总超时取一次 → 进程被杀且是 GET 则重放一次。
@@ -245,15 +297,17 @@ private final class HostChannel {
         // WebView 会一直没挂上，JS/挑战会被节流；attachToWindow 有 superview
         // 守卫，已挂上时是空操作。
         attachToWindow()
-        await acquireFetchSlot()
+        try await acquireFetchSlot()
         // acquire 成功必有一次 release：defer 在 checkCancellation 之前装好，
         // 取消进来时 defer 也会跑，不漏 slot。
         defer { releaseFetchSlot() }
         try Task.checkCancellation()
+        // F6：teardown 放行等候者后走到这里——通道已拆，直接退出，不用 WebView。
+        guard !isClosed else { throw CancellationError() }
         let gen = generation
         do {
             return try await withTimeout(seconds: timeout) {
-                try await self.fetchOnce(url: url, method: method, headers: headers, body: body)
+                try await self.fetchOnce(url: url, method: method, headers: headers, body: body, timeout: timeout)
             }
         } catch {
             // ⑤ 进程被杀：generation 变了，且是幂等 GET → 自动重放一次。
@@ -261,7 +315,7 @@ private final class HostChannel {
             if generation != gen, method == "GET" {
                 do {
                     return try await withTimeout(seconds: timeout) {
-                        try await self.fetchOnce(url: url, method: method, headers: headers, body: body)
+                        try await self.fetchOnce(url: url, method: method, headers: headers, body: body, timeout: timeout)
                     }
                 } catch {
                     // ⑧ 重放仍失败 → 通道级失败，60 秒熔断。
@@ -274,11 +328,13 @@ private final class HostChannel {
     }
 
     /// 取一次：先保 clearance → 原生快路径（验过才用）→ WebView 路。
+    /// timeout 一路传给页内 fetch（F5：页内 AbortController 的时限）。
     private func fetchOnce(
         url: URL,
         method: String,
         headers: [String: String],
-        body: Data?
+        body: Data?,
+        timeout: TimeInterval
     ) async throws -> WebFetchResult {
         // ④ 先保 clearance（新鲜的直接过；过期/没有就暖机——复用 item 17 的逻辑）。
         await ensureClearanceIfNeeded()
@@ -291,7 +347,7 @@ private final class HostChannel {
         }
         // ⑥ 同源走页内 fetch；跨源走 navigate-and-read 兜底。
         if isSameOrigin(url) {
-            return try await fetchInPage(url: url, method: method, headers: headers, body: body)
+            return try await fetchInPage(url: url, method: method, headers: headers, body: body, timeout: timeout)
         } else {
             guard method == "GET" else {
                 throw WebFetchError.corsBlocked("跨源 \(method) 不支持（导航只能 GET，页内 fetch 会被 CORS 拦）")
@@ -353,10 +409,25 @@ private final class HostChannel {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        // cookie：从通道 WebView 的默认仓里取当前 host 的 cf_clearance 等，
-        // 只带当前 host 的（不跨 host 串 cookie；Secure 的只走 https）。
-        let cookies = await cookiesForHost(host, scheme: url.scheme)
-        let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        // cookie：从通道 WebView 的默认仓里取目标 URL 能用的 cf_clearance 等
+        //（按 domain/过期/Secure/路径过滤，只带当前 host 的，不跨 host 串）。
+        // F15 合同：调用方自带的 Cookie 头优先——同名 cookie 只留调用方那份，
+        // 其余名字补通道仓里的；两边都没有就不发 Cookie 头。注意 headers
+        // 循环里已经 set 过一次调用方的 Cookie，这里是合并后的最终值。
+        let callerCookie = headers.first { $0.key.lowercased() == "cookie" }?.value ?? ""
+        let callerNames = Set(
+            callerCookie.split(separator: ";").compactMap { part -> String? in
+                guard let name = part.split(separator: "=", maxSplits: 1).first else { return nil }
+                let trimmed = name.trimmingCharacters(in: .whitespaces)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        )
+        let cookies = await cookiesForHost(for: url)
+        var cookieParts = cookies
+            .filter { !callerNames.contains($0.name) }
+            .map { "\($0.name)=\($0.value)" }
+        if !callerCookie.isEmpty { cookieParts.append(callerCookie) }
+        let cookieHeader = cookieParts.joined(separator: "; ")
         if !cookieHeader.isEmpty {
             request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
@@ -383,30 +454,72 @@ private final class HostChannel {
     // MARK: 页内 fetch（同源）
 
     /// 同源页内 fetch：JS fetch + arrayBuffer，超 8MB 先拒，分块 base64 取回。
+    /// 外层只管缓冲清理：成功路径由 impl 自己删，失败/取消路径这里 fire-and-
+    /// forget 删（原任务可能已取消，新起一个任务删，不等结果）。
     private func fetchInPage(
         url: URL,
         method: String,
         headers: [String: String],
-        body: Data?
+        body: Data?,
+        timeout: TimeInterval
+    ) async throws -> WebFetchResult {
+        let bufferID = UUID().uuidString
+        do {
+            return try await fetchInPageImpl(
+                url: url, method: method, headers: headers, body: body,
+                bufferID: bufferID, timeout: timeout
+            )
+        } catch {
+            // F3：失败/取消也要删页内缓冲，不然它一直占着内存等下次同 id
+            // 碰巧复用（id 是 UUID 不会复用，但不删就是一次泄漏）。
+            Task { @MainActor [weak self] in
+                try? await self?.evaluateJS("delete window.__xspFetchBuffers[\(jsonString(bufferID))]")
+            }
+            throw error
+        }
+    }
+
+    /// 同源页内 fetch 的实现（见 fetchInPage 的外层注释）。
+    private func fetchInPageImpl(
+        url: URL,
+        method: String,
+        headers: [String: String],
+        body: Data?,
+        bufferID: String,
+        timeout: TimeInterval
     ) async throws -> WebFetchResult {
         let urlJSON = jsonString(url.absoluteString)
         let methodJSON = jsonString(method)
         let headersJSON = jsonString(headers)
+        let bufferIDJSON = jsonString(bufferID)
         let bodyB64 = body.map { $0.base64EncodedString() } ?? ""
-        // body 是 base64 字符串，JS 里 atob 解回字节（fetch 的 body 要 Uint8Array）。
+        // F2：callAsyncJavaScript 把脚本当 async 函数体跑，会 await 它返回
+        // 的 promise 再结算——evaluateJavaScript 不等 promise，旧的 async
+        // IIFE 在这里永远返回 undefined，页内 fetch 全失败。
+        // F5：AbortController 按本次总超时 abort fetch，让挂起的页内请求
+        // 自己结算，不只靠外层 withTimeout 的门。
+        // F3：缓冲按请求 id 存在 window.__xspFetchBuffers[id] 里——通道
+        // 允许 2 个并发取页，全局单缓冲会被后到的请求覆盖（旧
+        // window.__xspFetchBuf 已删）。
         let js = """
-        (async function(){
-          var init = { method: \(methodJSON), headers: \(headersJSON), credentials: 'include' };
-          if (\(bodyB64.isEmpty ? "false" : "true")) {
-            init.body = Uint8Array.from(atob("\(bodyB64)"), function(c){ return c.charCodeAt(0); });
-          }
+        window.__xspFetchBuffers = window.__xspFetchBuffers || {};
+        var init = { method: \(methodJSON), headers: \(headersJSON), credentials: 'include' };
+        if (\(bodyB64.isEmpty ? "false" : "true")) {
+          init.body = Uint8Array.from(atob("\(bodyB64)"), function(c){ return c.charCodeAt(0); });
+        }
+        var __xspAbort = new AbortController();
+        init.signal = __xspAbort.signal;
+        var __xspTimer = setTimeout(function(){ __xspAbort.abort(); }, \(Int(max(timeout, 1) * 1000)));
+        try {
           var r = await fetch(\(urlJSON), init);
           var buf = await r.arrayBuffer();
-          window.__xspFetchBuf = buf;
+          window.__xspFetchBuffers[\(bufferIDJSON)] = buf;
           var hdrs = {};
           r.headers.forEach(function(v, k){ hdrs[k] = v; });
           return JSON.stringify({ status: r.status, url: r.url, headers: hdrs, bytes: buf.byteLength });
-        })()
+        } finally {
+          clearTimeout(__xspTimer);
+        }
         """
         let meta = try await evaluateJSON(js)
         guard let status = meta["status"] as? Int,
@@ -430,7 +543,9 @@ private final class HostChannel {
         for i in 0..<chunkCount {
             let chunkJS = """
             (function(){
-              var buf = window.__xspFetchBuf;
+              var bufs = window.__xspFetchBuffers;
+              if (!bufs) return '';
+              var buf = bufs[\(bufferIDJSON)];
               if (!buf) return '';
               var n = \(Self.fetchChunkBytes);
               var bytes = new Uint8Array(buf, \(i) * n, Math.min(n, buf.byteLength - \(i) * n));
@@ -455,6 +570,16 @@ private final class HostChannel {
                 throw WebFetchError.challengeFailed
             }
         }
+        // F3：取完删掉本请求的页内缓冲（成功路径；失败路径由外层删）。
+        try? await evaluateJS("delete window.__xspFetchBuffers[\(bufferIDJSON)]")
+        // 分块取回的字节数必须与元信息一致——缓冲丢了会返回空块，短了
+        // 不能悄悄当成完整数据交给模块。
+        guard data.count == bytes else {
+            throw WebFetchError.underlying(NSError(
+                domain: "WebViewFetchChannel", code: -7,
+                userInfo: [NSLocalizedDescriptionKey: "分块取回字节数不符（取到 \(data.count)/应有 \(bytes)）"]
+            ))
+        }
         let finalURL = (meta["url"] as? String) ?? url.absoluteString
         return WebFetchResult(
             status: status, data: data,
@@ -467,6 +592,11 @@ private final class HostChannel {
 
     /// 跨源兜底：整页导航到目标 URL，读整页 HTML，读完导航回首页恢复
     /// 同源上下文（下一次页内 fetch 才能继续同源）。
+    /// 限制（F16）：这不是等价的 HTTP 取页——请求头不会带上这次导航
+    ///（WKWebView 普通 load 不发自定义头，只有通道自己的 UA/cookie），
+    /// 返回的也不是原始响应体，而是整页 HTML；只适用于 HTML 文档取回，
+    /// 非 HTML 内容类型直接拒掉。finalURL 取最后一次主框响应的 URL
+    ///（跟随重定向后的），不是请求的 URL。
     private func fetchByNavigation(url: URL) async throws -> WebFetchResult {
         try await navigate(to: url, timeout: 30)
         // 挑战判定：主框响应头 + 标题双认（头优先，标题兜底）。
@@ -478,6 +608,16 @@ private final class HostChannel {
         if title.contains("Just a moment") || title.contains("Attention Required") {
             try? await navigateHomeBestEffort()
             throw WebFetchError.challengeFailed
+        }
+        // F16：只取 HTML 文档——跨源兜底返回的是整页 HTML，非 HTML
+        //（JSON/图片/二进制）没有等价的取回方式，直接拒掉。
+        let contentType = (lastResponseHeaders["content-type"] ?? "").lowercased()
+        if !contentType.isEmpty, !contentType.contains("text/html") {
+            try? await navigateHomeBestEffort()
+            throw WebFetchError.underlying(NSError(
+                domain: "WebViewFetchChannel", code: -6,
+                userInfo: [NSLocalizedDescriptionKey: "跨源兜底只取 HTML 文档（内容类型 \(contentType)）"]
+            ))
         }
         guard let html = try await evaluateJS("document.documentElement.outerHTML") as? String else {
             try? await navigateHomeBestEffort()
@@ -499,7 +639,7 @@ private final class HostChannel {
         return WebFetchResult(
             status: status, data: data,
             headers: headers.mapKeys { $0.lowercased() },
-            finalURL: url.absoluteString
+            finalURL: lastResponseURL ?? url.absoluteString
         )
     }
 
@@ -518,22 +658,31 @@ private final class HostChannel {
     /// 超时取消都会让 navigate 返回，defer 一定会放锁；所以
     /// handleProcessTerminated 里绝不碰锁）。
     private func navigate(to url: URL, timeout: TimeInterval) async throws {
-        await lockNavigation()
+        try await lockNavigation()
         defer { unlockNavigation() }
         try Task.checkCancellation()
+        // F6：teardown 放行等候者后走到这里——通道已拆，直接退出。
+        guard !isClosed else { throw CancellationError() }
         let outcome = try await withTimeout(seconds: timeout) {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<NavigationOutcome, Error>) in
                     self.pendingNavigation = NavigationBox(cont)
-                    self.webView.load(URLRequest(url: url))
+                    // F4：记下 load 返回的 WKNavigation，delegate 回调带的对象
+                    // 与它不是同一只时，是超时后迟到的旧回调，直接丢弃。
+                    self.pendingNavigationID = self.webView.load(URLRequest(url: url))
                 }
             } onCancel: {
                 Task { @MainActor in
-                    // 超时/取消：停掉这次加载，摘掉待完成的盒子（delegate
-                    // 之后再回调 didFail 时 pendingNavigation 已是 nil，
-                    // completeNavigation 是 no-op，不会误完成别人的导航）。
+                    // 超时/取消：停掉这次加载，把待完成的盒子一次性取走并
+                    // 以 CancellationError 结算（F4：旧代码只清 nil 不 resume，
+                    // 挂起的任务就泄漏了）。delegate 回调与取消竞争同一只盒子
+                    //（都在 MainActor 上取），只可能有一方 resume。
                     self.webView.stopLoading()
-                    self.pendingNavigation = nil
+                    if let box = self.pendingNavigation {
+                        self.pendingNavigation = nil
+                        self.pendingNavigationID = nil
+                        box.cont.resume(throwing: CancellationError())
+                    }
                 }
             }
         }
@@ -555,14 +704,28 @@ private final class HostChannel {
     /// 关键不变量：队列非空时 running 一定 == max（pump 在 release 里
     /// 同步跑，没有“有空位却没人被恢复”的窗口）；running < max 时新来
     /// 的取页直接拿 slot，不进队——所以已取消的队首永远不会卡住后来者。
-    private func acquireFetchSlot() async {
+    /// F7：等候可取消——取消时把自己从队列摘掉并 resume(false)，等候任务
+    /// 醒来抛 CancellationError；已拿到 slot 的任务取消时由 runFetch 的
+    /// defer 放 slot（acquire 返回后才查取消，不在这里漏）。
+    private func acquireFetchSlot() async throws {
+        try Task.checkCancellation()
         if runningFetches < Self.maxConcurrentFetches {
             runningFetches += 1
             return
         }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            fetchWaiters.append(cont)
+        let id = UUID()
+        let granted = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                fetchWaiters.append(FetchWaiter(id: id, cont: cont))
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let idx = self.fetchWaiters.firstIndex(where: { $0.id == id }) {
+                    self.fetchWaiters.remove(at: idx).cont.resume(returning: false)
+                }
+            }
         }
+        guard granted else { throw CancellationError() }
     }
 
     private func releaseFetchSlot() {
@@ -573,25 +736,37 @@ private final class HostChannel {
     private func pumpFetchQueue() {
         while runningFetches < Self.maxConcurrentFetches, !fetchWaiters.isEmpty {
             runningFetches += 1
-            fetchWaiters.removeFirst().resume()
+            fetchWaiters.removeFirst().cont.resume(returning: true)
         }
     }
 
     /// 导航互斥锁（一次一个导航；锁让渡给队首，队首醒来后 defer 解锁）。
-    private func lockNavigation() async {
+    /// F7：与取页门同款，取消时摘队 resume(false)，不占锁。
+    private func lockNavigation() async throws {
+        try Task.checkCancellation()
         if !navLocked {
             navLocked = true
             return
         }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            navWaiters.append(cont)
+        let id = UUID()
+        let granted = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                navWaiters.append(NavWaiter(id: id, cont: cont))
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let idx = self.navWaiters.firstIndex(where: { $0.id == id }) {
+                    self.navWaiters.remove(at: idx).cont.resume(returning: false)
+                }
+            }
         }
+        guard granted else { throw CancellationError() }
     }
 
     private func unlockNavigation() {
         if let waiter = navWaiters.first {
             navWaiters.removeFirst()
-            waiter.resume() // 锁让渡给它，navLocked 保持 true
+            waiter.cont.resume(returning: true) // 锁让渡给它，navLocked 保持 true
         } else {
             navLocked = false
         }
@@ -638,6 +813,7 @@ private final class HostChannel {
         // 未完成的导航失败（delegate 的 didFail 不一定会再调）。
         if let pending = pendingNavigation {
             pendingNavigation = nil
+            pendingNavigationID = nil
             pending.cont.resume(returning: .failed(NSError(
                 domain: WKErrorDomain, code: WKError.webContentProcessTerminated.rawValue,
                 userInfo: [NSLocalizedDescriptionKey: "内容进程被杀"]
@@ -650,16 +826,36 @@ private final class HostChannel {
         // 导航状态清零（新 WebView 没有上一次的响应）。
         lastResponseStatus = nil
         lastResponseHeaders = [:]
+        lastResponseURL = nil
         lastResponseWasChallenge = false
     }
 
     /// 淘汰/销毁：从窗口摘掉，delegate 断开。
+    /// F6：旧代码只取消 inFlight 任务，导航/等候队列的 continuation 永远
+    /// 挂起。 teardown 现在：标记 closed（后续取页直接报 unavailable），
+    /// 把待完成导航以 CancellationError 结算，把两个等候队列全部放行
+    ///（Never continuation 只能 resume；等候者醒来后撞上 isClosed 检查
+    /// 退出，见 runFetch/navigate），再取消在途任务。重复 teardown 是空操作。
     func teardown() {
+        guard !isClosed else { return }
+        isClosed = true
+        if let pending = pendingNavigation {
+            pendingNavigation = nil
+            pendingNavigationID = nil
+            pending.cont.resume(throwing: CancellationError())
+        }
+        let fWaiters = fetchWaiters
+        fetchWaiters.removeAll()
+        fWaiters.forEach { $0.cont.resume(returning: true) }
+        let nWaiters = navWaiters
+        navWaiters.removeAll()
+        nWaiters.forEach { $0.cont.resume(returning: true) }
         webView.navigationDelegate = nil
         webView.removeFromSuperview()
         webView.stopLoading()
         inFlight.values.forEach { $0.task.cancel() }
         inFlight.removeAll()
+        inFlightWaiters.removeAll()
     }
 
     /// 通道级失败 → 60 秒熔断。
@@ -685,24 +881,42 @@ private final class HostChannel {
         scheme?.lowercased() == "http" ? 80 : 443
     }
 
-    /// 从通道 WebView 的默认仓里取当前 host 的 cookie（getAllCookies 是
-    /// 回调式，CloudflareWarmup:301 同款；按 domain/过期/Secure 过滤，
-    /// 只带当前 host 的，不跨 host 串）。
-    private func cookiesForHost(_ host: String, scheme: String?) async -> [HTTPCookie] {
+    /// 从通道 WebView 的默认仓里取目标 URL 能用的 cookie（getAllCookies 是
+    /// 回调式，CloudflareWarmup:301 同款；按 domain/过期/Secure/路径过滤，
+    /// 只带当前 host 的，不跨 host 串——F14：路径也要认，/private 的 cookie
+    /// 不许发到 /public）。
+    private func cookiesForHost(for url: URL) async -> [HTTPCookie] {
         let all = await withCheckedContinuation { (cont: CheckedContinuation<[HTTPCookie], Never>) in
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cont.resume(returning: $0) }
         }
-        let lowerHost = host.lowercased()
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return [] }
+        let scheme = url.scheme?.lowercased()
+        let requestPath = url.path.isEmpty ? "/" : url.path
         return all.filter { cookie in
             if let expires = cookie.expiresDate, expires <= Date() { return false }
-            if cookie.isSecure && scheme?.lowercased() == "http" { return false }
+            if cookie.isSecure && scheme == "http" { return false }
             let domain = cookie.domain.lowercased()
+            let domainOK: Bool
             if domain.hasPrefix(".") {
                 let bare = String(domain.dropFirst())
-                return lowerHost == bare || lowerHost.hasSuffix(domain)
+                domainOK = host == bare || host.hasSuffix(domain)
+            } else {
+                domainOK = host == domain
             }
-            return lowerHost == domain
+            guard domainOK else { return false }
+            // F14：RFC 6265 §5.1.4 路径匹配（空 path 按 "/" 算）。
+            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+            return cookiePathMatches(cookiePath: cookiePath, requestPath: requestPath)
         }
+    }
+
+    /// RFC 6265 §5.1.4：请求路径等于 cookie 路径，或 cookie 路径是请求
+    /// 路径的目录前缀（后跟 "/"），或 cookie 路径以 "/" 结尾且是前缀。
+    private func cookiePathMatches(cookiePath: String, requestPath: String) -> Bool {
+        if requestPath == cookiePath { return true }
+        if cookiePath.hasSuffix("/"), requestPath.hasPrefix(cookiePath) { return true }
+        if requestPath.hasPrefix(cookiePath + "/") { return true }
+        return false
     }
 
     /// single-flight 的 key（GET 才用）：URL + 方法 + 头 + 体哈希。
@@ -715,33 +929,116 @@ private final class HostChannel {
         return parts.joined(separator: "|")
     }
 
-    /// 总超时：工作任务 vs 睡眠任务竞速；超时抛 WebFetchError.timeout。
+    /// 总超时：一次性门（F5）——deadline 任务与工作任务竞速结算同一个
+    /// continuation，先到者赢，输的一方直接丢弃。旧的 TaskGroup 版在 group
+    /// 退出时要等挂起的子任务（evaluateJS 的 continuation 没有取消处理、
+    /// WebKit 不回调就永远挂起），调用方会被拖过 deadline 很久。
+    /// 取消同样走这扇门：调用方取消时门立刻以 CancellationError 结算，
+    /// 不等底层操作。调用点签名不变（withTimeout(seconds:operation:)）。
+    /// 注意：没有加 `T: Sendable`——navigate() 的 T 是 NavigationOutcome，
+    /// 含 Error（非 Sendable），加了约束那处调用点直接编译错。
     private func withTimeout<T>(seconds: TimeInterval, operation: @escaping () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(max(seconds, 0.1) * 1_000_000_000))
-                throw WebFetchError.timeout
+        try Task.checkCancellation()
+        // 门状态只在 MainActor 上碰（HostChannel 全类 @MainActor，两个
+        // Task 也都钉在 MainActor 上），不用另加锁。
+        final class GateState: @unchecked Sendable {
+            var done = false
+            var cont: CheckedContinuation<T, Error>?
+            var opTask: Task<Void, Never>?
+            var timerTask: Task<Void, Never>?
+        }
+        let state = GateState()
+        @MainActor func settle(_ result: Result<T, Error>) {
+            guard !state.done else { return }
+            state.done = true
+            let cont = state.cont
+            state.cont = nil
+            state.timerTask?.cancel()
+            switch result {
+            case .success(let value): cont?.resume(returning: value)
+            case .failure(let error): cont?.resume(throwing: error)
             }
-            guard let result = try await group.next() else { throw WebFetchError.timeout }
-            group.cancelAll()
-            return result
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+                state.cont = cont
+                state.opTask = Task { @MainActor in
+                    do {
+                        settle(.success(try await operation()))
+                    } catch {
+                        settle(.failure(error))
+                    }
+                }
+                state.timerTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0.1) * 1_000_000_000))
+                    settle(.failure(WebFetchError.timeout))
+                    state.opTask?.cancel()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                settle(.failure(CancellationError()))
+                state.opTask?.cancel()
+                state.timerTask?.cancel()
+            }
         }
     }
 
     /// evaluateJavaScript 的 async 包装（进程被杀时回调带 WKError）。
+    /// 取消可结算（F5）：取消时以 CancellationError 结算，迟到的 WebKit
+    /// 回调由 OneShot 丢弃，不会 double-resume；调用前先查一次取消，
+    /// 堵住“进函数时已取消、onCancel 在盒子建好前就跑了”的洞。
     private func evaluateJS(_ script: String) async throws -> Any? {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
-            webView.evaluateJavaScript(script) { result, error in
-                if let error { cont.resume(throwing: error) }
-                else { cont.resume(returning: result) }
+        try Task.checkCancellation()
+        var box: OneShot<Any?>?
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
+                let b = OneShot(cont)
+                box = b
+                webView.evaluateJavaScript(script) { result, error in
+                    Task { @MainActor in
+                        if let error { b.resume(throwing: error) }
+                        else { b.resume(returning: result) }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                box?.resume(throwing: CancellationError())
             }
         }
     }
 
-    /// evaluateJavaScript + JSON 解析（页内 fetch 的元信息）。
+    /// callAsyncJavaScript 的 async 包装（F2）：与 evaluateJS 一样回调，
+    /// 但会 await 脚本返回的 promise 再结算（页内 fetch 的 async 脚本
+    /// 必须走这里；脚本按 async 函数体写，可用顶层 await/return）。
+    private func evaluateAsyncJS(_ script: String) async throws -> Any? {
+        try Task.checkCancellation()
+        var box: OneShot<Any?>?
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
+                let b = OneShot(cont)
+                box = b
+                webView.callAsyncJavaScript(script, in: .page) { result in
+                    Task { @MainActor in
+                        switch result {
+                        case .success(let value): b.resume(returning: value)
+                        case .failure(let error): b.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                box?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    /// evaluateJavaScript + JSON 解析（页内 fetch 的元信息）——必须走
+    /// callAsyncJavaScript（F2：evaluateJavaScript 不等 promise）。
     private func evaluateJSON(_ script: String) async throws -> [String: Any] {
-        guard let text = try await evaluateJS(script) as? String,
+        guard let text = try await evaluateAsyncJS(script) as? String,
               let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data),
               let dict = json as? [String: Any] else {
@@ -780,18 +1077,58 @@ private final class HostChannel {
 
     // MARK: delegate 回调入口（ChannelDelegate 调）
 
-    /// 主框响应：记状态码/响应头/是不是挑战。
-    func noteMainFrameResponse(status: Int?, headers: [String: String], isChallenge: Bool) {
+    /// 主框响应：记状态码/响应头/最终 URL/是不是挑战。
+    func noteMainFrameResponse(status: Int?, headers: [String: String], isChallenge: Bool, finalURL: String?) {
         lastResponseStatus = status
         lastResponseHeaders = headers
         lastResponseWasChallenge = isChallenge
+        lastResponseURL = finalURL
     }
 
-    /// 导航完成（didFinish）。
-    func completeNavigation(_ outcome: NavigationOutcome) {
+    /// 导航完成（didFinish）。navigation 是 delegate 回调带的对象；
+    /// 与 pendingNavigationID 不是同一只时，是超时后迟到的旧回调，直接丢弃（F4）。
+    /// navigation 为 nil 时无法比对，按当前这次认（不挂起）。
+    func completeNavigation(_ outcome: NavigationOutcome, navigation: WKNavigation? = nil) {
+        if let navigation, let pending = pendingNavigationID, navigation !== pending { return }
         guard let box = pendingNavigation else { return }
         pendingNavigation = nil
+        pendingNavigationID = nil
         box.cont.resume(returning: outcome)
+    }
+}
+
+/// 并发门等候者（F7）：cont 带 Bool——true = 拿到 slot，false = 取消前
+/// 被摘掉。取消与放行在 MainActor 上竞争，恰好一方 resume，不会 double-resume。
+private struct FetchWaiter {
+    let id: UUID
+    let cont: CheckedContinuation<Bool, Never>
+}
+
+/// 导航锁等候者（F7）：与 FetchWaiter 同款，true = 锁让渡给你。
+private struct NavWaiter {
+    let id: UUID
+    let cont: CheckedContinuation<Bool, Never>
+}
+
+/// WebKit 回调的一次性盒子（F5）：取消/超时/回调三方竞争，只认第一次
+/// resume；迟到的回调直接丢弃，不会 double-resume（checked continuation
+/// 会 trap）。只在 MainActor 上碰。
+@MainActor
+private final class OneShot<T> {
+    private var cont: CheckedContinuation<T, Error>?
+    private var done = false
+    init(_ cont: CheckedContinuation<T, Error>) { self.cont = cont }
+    func resume(returning value: T) {
+        guard !done, let cont else { return }
+        done = true
+        self.cont = nil
+        cont.resume(returning: value)
+    }
+    func resume(throwing error: Error) {
+        guard !done, let cont else { return }
+        done = true
+        self.cont = nil
+        cont.resume(throwing: error)
     }
 }
 
@@ -833,20 +1170,21 @@ private final class ChannelDelegate: NSObject, WKNavigationDelegate {
         channel?.noteMainFrameResponse(
             status: httpResponse?.statusCode,
             headers: headers,
-            isChallenge: WordPressHTTP.isChallenge(response: response)
+            isChallenge: WordPressHTTP.isChallenge(response: response),
+            finalURL: response.url?.absoluteString
         )
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        channel?.completeNavigation(.finished)
+        channel?.completeNavigation(.finished, navigation: navigation)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        channel?.completeNavigation(.failed(error))
+        channel?.completeNavigation(.failed(error), navigation: navigation)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        channel?.completeNavigation(.failed(error))
+        channel?.completeNavigation(.failed(error), navigation: navigation)
     }
 
     /// ⑤ 内容进程被杀：重建 WebView + generation +1（通道里处理）。

@@ -898,10 +898,10 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
     }
 
     /// item 7①：该请求是否 DoH-first（Branch 2 条件，data() 与 stream()
-    /// 共用）。偏好 host 必走；无偏好时 classify：毒 → 走；未知 →
-    /// scope 未知干净才走；干净 → 不走。调用方已排除 hasStreamBody /
-    /// 显式代理 / 非 https / 已试过传输 / 强制·熔断 host——classify 只
-    /// 在“无偏好、无强制、无熔断”的 host 上跑，缓存命中时只是锁内一次读。
+    /// 共用）。偏好 host 必走；无偏好时 classify：毒 → 走；未知 → 一律走
+    ///（F11：scope-clean 推断不再给 unknown 放行）；干净 → 不走。调用方已排除
+    /// hasStreamBody / 显式代理 / 非 https / 已试过传输 / 强制·熔断 host——
+    /// classify 只在“无偏好、无强制、无熔断”的 host 上跑，缓存命中时只是锁内一次读。
     private func isDoHFirst(host: String?, cookieScope: String?) async -> Bool {
         guard let host, !host.isEmpty else { return false }
         if DoHFallbackClient.shared.isDoHPreferred(for: host) { return true }
@@ -909,7 +909,10 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         case .poisoned:
             return true
         case .unknown:
-            return !HostClassifier.shared.isScopeKnownClean(scope: cookieScope)
+            // F11：未知 host 严格 DoH-first——一个 scope 有一个 clean host
+            // 就放行未知 host 是错的（未知可能是刚被污染的新 CDN host，
+            // tubejav 每视频一个新 host 就是这么来的）。
+            return true
         case .clean:
             return false
         }

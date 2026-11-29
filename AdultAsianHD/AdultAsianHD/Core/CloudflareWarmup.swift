@@ -138,15 +138,22 @@ final class CloudflareWarmup {
         }
         warmupRunning = true
         Task { [weak self, weak webView] in
-            guard let self, let webView else {
+            guard let self else {
                 // self 是进程级单例，正常走不到这里；走到了 completion 照调，
-                // 队列已死也不再有人等它（warmupRunning 滞留 true 无人在意）。
+                // 队列已死也不再有人等它。
                 req.completion()
                 return
             }
+            // F10：清理 defer 在 self 解包后立刻建立（旧代码的 defer 在
+            // guard let webView 之后，webView 没了就直接 return、warmupRunning
+            // 永远滞留 true，后面排队的预热全部饿死）。
             defer {
                 self.warmupRunning = false
                 self.drainWarmupQueue()
+            }
+            guard let webView else {
+                req.completion()
+                return
             }
             if await self.hasFreshClearance(for: req.host, in: webView) {
                 req.completion()

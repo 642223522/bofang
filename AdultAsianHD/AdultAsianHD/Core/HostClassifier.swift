@@ -19,12 +19,15 @@ import Foundation
 /// - 某 scope 下任一 host 判 poisoned → 该 scope 记为 DoH-prone；
 ///   此后该 scope 下未分类的 host 也默认 DoH-first（分支 2 的 unknown 口径）。
 /// - 某 scope 只有 clean host、零 poisoned → 该 scope 记为 known-clean；
-///   其未分类 host 走 URLSession 快路径（系统 DNS），失败仍有分支 3 → 传输兜底。
+///   （F11：known-clean 不再放行 unknown host——unknown 一律 DoH-first，
+///   scope 推断只对已分类为 clean 的 host 有效；isScopeKnownClean 保留
+///   供以后 scope 策略用，当前 isDoHFirst 不再查它。）
 /// - scope 为 nil（调用方没传，如探针）时 unknown 一律 DoH-first。
 /// 缓存：clean/poisoned 300 秒；unknown 60 秒（解析失败可能是瞬时的，
-/// 不宜久钉）。网络切换时 DoHFallbackClient.resetForNetworkChange() 清偏好；
-/// 这里的缓存 TTL 短，过期自然失效，不另挂 reset（TTL 到期前一次误判最多
-/// 影响一个 5 分钟窗口，且兜底梯子仍在）。
+/// 不宜久钉）。网络切换时 resetForNetworkChange() 清掉缓存 + scope 记忆
+///（F13：scope 记忆之前是永久的，Wi-Fi 下干净的 scope 切网后仍会被当成
+/// 干净——与 DoHFallbackClient.resetForNetworkChange() 同一调用点清，
+/// 三个 ND 网络切换入口都经它）。
 enum HostClass: String, Sendable {
     case clean
     case poisoned
@@ -59,62 +62,94 @@ final class HostClassifier: @unchecked Sendable {
     func classify(host: String, scope: String? = nil) async -> HostClass {
         let key = host.lowercased()
         guard !key.isEmpty else { return .unknown }
-        lock.lock()
-        if let cached = cache[key], cached.expiresAt > Date() {
-            lock.unlock()
+        if let cached = lock.withLock({ cache[key] }), cached.expiresAt > Date() {
+            // F12：缓存命中也要把结论记进 scope 记忆——否则先缓存的结论
+            // 永远进不了 scope 记忆，scope 会被误判成 known-clean。
+            lock.withLock { recordScopeEvidenceLocked(scope: scope, result: cached.value, key: key) }
             return cached.value
         }
-        lock.unlock()
         let result = await classifyUncached(host: key)
-        lock.lock()
-        let ttl = result == .unknown ? Self.unknownTTL : Self.cleanTTL
-        cache[key] = CachedClass(value: result, expiresAt: Date().addingTimeInterval(ttl))
-        if let scope, !scope.isEmpty {
-            if result == .poisoned {
-                scopePoisonedHosts[scope, default: []].insert(key)
-            } else if result == .clean {
-                scopeCleanHosts[scope, default: []].insert(key)
-            }
+        lock.withLock {
+            let ttl = result == .unknown ? Self.unknownTTL : Self.cleanTTL
+            cache[key] = CachedClass(value: result, expiresAt: Date().addingTimeInterval(ttl))
+            recordScopeEvidenceLocked(scope: scope, result: result, key: key)
         }
-        lock.unlock()
         return result
     }
 
-    /// 该 scope 是否已知干净（有 clean host、零 poisoned）：unknown host 可走快路径。
+    /// 记 scope 记忆（调用方必须已持 lock——classify 的两处写缓存都在
+    /// withLock 里调它；unknown 不记，解析失败不算站点的证据）。
+    private func recordScopeEvidenceLocked(scope: String?, result: HostClass, key: String) {
+        guard let scope, !scope.isEmpty else { return }
+        if result == .poisoned {
+            scopePoisonedHosts[scope, default: []].insert(key)
+        } else if result == .clean {
+            scopeCleanHosts[scope, default: []].insert(key)
+        }
+    }
+
+    /// 网络切换时清掉全部缓存 + scope 记忆（F13）：host 缓存 TTL 只有
+    /// 60–300 秒，但 scope 记忆之前永久有效——Wi-Fi 下干净的 scope 切到
+    /// 污染网后仍会被当成 known-clean。调用点：DoHFallbackClient
+    /// .resetForNetworkChange() 内（三个 ND 网络切换入口都经它，与 DoH
+    /// 偏好/IP 缓存一起落地）——那一行不在本文件，见 fix-round6 报告。
+    func resetForNetworkChange() {
+        lock.withLock {
+            cache.removeAll()
+            scopePoisonedHosts.removeAll()
+            scopeCleanHosts.removeAll()
+        }
+    }
+
+    /// 该 scope 是否已知干净（有 clean host、零 poisoned）。F11 之后
+    /// isDoHFirst 不再用它给 unknown host 放行——保留供以后 scope 策略用。
     func isScopeKnownClean(scope: String?) -> Bool {
         guard let scope, !scope.isEmpty else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        let hasClean = scopeCleanHosts[scope]?.isEmpty == false
-        let hasPoisoned = scopePoisonedHosts[scope]?.isEmpty == false
-        return hasClean && !hasPoisoned
+        return lock.withLock {
+            let hasClean = scopeCleanHosts[scope]?.isEmpty == false
+            let hasPoisoned = scopePoisonedHosts[scope]?.isEmpty == false
+            return hasClean && !hasPoisoned
+        }
     }
 
     /// 该 scope 是否 DoH-prone（任一 host 判过 poisoned）：未分类 host 默认 DoH-first。
     func isScopeDoHProne(scope: String?) -> Bool {
         guard let scope, !scope.isEmpty else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        return scopePoisonedHosts[scope]?.isEmpty == false
+        return lock.withLock {
+            scopePoisonedHosts[scope]?.isEmpty == false
+        }
     }
 
-    /// 无缓存分类：系统解析 + 污染判断，2 秒超时按 unknown。
+    /// 无缓存分类：系统解析 + 污染判断，2 秒超时按 unknown（F9：一次性门，
+    /// 超时调用方直接返回，不等 detached 的 getaddrinfo；它跑完后把真实
+    /// 结论写进缓存，下次命中）。
     private func classifyUncached(host: String) async -> HostClass {
-        let ips: [String]? = await withTaskGroup(of: [String]?.self, returning: [String]?.self) { group in
-            group.addTask {
-                await Task.detached(priority: .utility) { Self.resolveSystemIPs(host: host) }.value
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(Self.classifyTimeout * 1_000_000_000))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        let box = ClassifyGateBox()
+        Task.detached(priority: .utility) { [weak self] in
+            let result = Self.classifyBySystemResolver(host: host)
+            box.complete(with: result)
+            self?.storeLateClassification(host: host, result: result)
         }
-        guard let ips, !ips.isEmpty else { return .unknown }
-        if ips.contains(where: { DoHFallbackClient.isPoisonedIP($0) }) { return .poisoned }
-        return .clean
+        return await box.wait(timeout: Self.classifyTimeout)
+    }
+
+    /// 系统解析器结论：A/AAAA 有答案且无一命中污染段 → clean；任一命中 → poisoned；
+    /// 解析失败/无答案 → unknown。
+    private static func classifyBySystemResolver(host: String) -> HostClass {
+        guard let ips = resolveSystemIPs(host: host), !ips.isEmpty else { return .unknown }
+        return ips.contains(where: { DoHFallbackClient.isPoisonedIP($0) }) ? .poisoned : .clean
+    }
+
+    /// 迟到的真实结论进缓存：只覆盖 unknown 条目（clean/poisoned 已是实测
+    /// 结论，不拿更晚的答案去顶；scope 记忆由 classify() 主路在下次缓存
+    /// 命中时按 F12 补记）。
+    private func storeLateClassification(host: String, result: HostClass) {
+        guard result != .unknown else { return }
+        lock.withLock {
+            if cache[host]?.value == .unknown {
+                cache[host] = CachedClass(value: result, expiresAt: Date().addingTimeInterval(Self.cleanTTL))
+            }
+        }
     }
 
     /// 系统解析器（getaddrinfo，与 AVPlayer 同一个 mDNSResponder）问 A/AAAA。
@@ -151,5 +186,48 @@ final class HostClassifier: @unchecked Sendable {
             cursor = node.pointee.ai_next
         }
         return ips.isEmpty ? nil : ips
+    }
+}
+
+/// 一次性分类门（F9）：解析任务与超时任务竞速 resume，调用方 2 秒一到
+/// 就按 unknown 返回，不等阻塞的 getaddrinfo；解析任务跑完后把真实
+/// 结论写进缓存（只覆盖 unknown 条目），不阻塞调用方。
+/// 状态全在 NSLock 后面（complete 与 wait 可能在不同任务上跑）。
+private final class ClassifyGateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: HostClass?
+    private var cont: CheckedContinuation<HostClass, Never>?
+    private var done = false
+
+    /// 解析任务完成时调：只认第一次（超时先赢了就丢弃）。
+    func complete(with value: HostClass) {
+        let toResume: CheckedContinuation<HostClass, Never>? = lock.withLock {
+            guard !done else { return nil }
+            done = true
+            result = value
+            let c = cont
+            cont = nil
+            return c
+        }
+        toResume?.resume(returning: value)
+    }
+
+    /// 等解析结果或超时（二者先到为准）。解析已完成时直接返回，不挂起。
+    func wait(timeout: TimeInterval) async -> HostClass {
+        await withCheckedContinuation { (cont: CheckedContinuation<HostClass, Never>) in
+            let existing: HostClass? = lock.withLock {
+                if let result { return result }
+                self.cont = cont
+                return nil
+            }
+            if let existing {
+                cont.resume(returning: existing)
+                return
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0.1) * 1_000_000_000))
+                self.complete(with: .unknown)
+            }
+        }
     }
 }
