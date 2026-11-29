@@ -66,12 +66,41 @@ enum CryptoImage {
         return decrypted
     }
 
+    /// 单字节 XOR 0x88 解密一段数据（海角图床协议）。
+    /// 站内图床 aiai.tplxbj.cn 的封面是单字节 XOR 加密（密钥 0x88，
+    /// 文件名带 `_xfile` 后缀）；实测 26 张真封面里 25 张回 200 但字节
+    /// 不是真图，XOR 0x88 后 22/24 张变回合法 JPEG/PNG/WEBP
+    ///（如 id 105892 解密后是合法 JPEG 800×538）。
+    /// 仅当 URL 是海角 XOR 封面时尝试（见 isXORCoverURL），且解密后必须
+    /// 通过 looksLikeImage 才算成功，误解密不了别的图。
+    static func xorDecrypt88(_ data: Data) -> Data {
+        var bytes = [UInt8](data)
+        for i in bytes.indices { bytes[i] ^= 0x88 }
+        return Data(bytes)
+    }
+
     /// 解码一张封面字节：本身是图片直接用；不是图片就按黄果协议解密一次，
+    /// 解出来是图片就用；是海角 XOR 封面时再试单字节 XOR 0x88，
     /// 解出来是图片就用；都不是返回 nil（调用方显示灰色占位）。
-    static func decodeCover(_ data: Data) -> Data? {
+    static func decodeCover(_ data: Data, urlString: String? = nil) -> Data? {
         if looksLikeImage(data) { return data }
         if let plain = decrypt(data), looksLikeImage(plain) { return plain }
+        if let urlString, isXORCoverURL(urlString) {
+            let xored = xorDecrypt88(data)
+            if looksLikeImage(xored) { return xored }
+        }
         return nil
+    }
+
+    /// 是不是海角图床的 XOR 封面：文件名带 `_xfile` 后缀，或 host 是
+    /// aiai.tplxbj.cn（站内 JS 也认 `_file` 形态，且该图床只出加密封面——
+    /// host 兜底，免得个别没后缀的封面漏解密）。
+    /// 安全：调用方在前两步已排除明文图；XOR 结果必须过 looksLikeImage
+    /// 才算成功，明文图永远走不到这里、也解密不出合法图头。
+    static func isXORCoverURL(_ urlString: String) -> Bool {
+        if urlString.contains("_xfile.") { return true }
+        guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
+        return host == "aiai.tplxbj.cn" || host.hasSuffix(".aiai.tplxbj.cn")
     }
 }
 
@@ -241,7 +270,7 @@ final class CoverImageCache: @unchecked Sendable {
 
 /// 封面图：替代裸 AsyncImage。
 /// 优先读 CoverImageCache（内存 → 磁盘），都未命中才走专用低并发 URLSession 拉图（不和视频抢带宽）；
-/// 失败 0.5 秒后重试一次，拉到的字节过 CryptoImage.decodeCover（黄果密文自动解密）后同时写入内存与磁盘。
+/// 失败 0.5 秒后重试一次，拉到的字节过 CryptoImage.decodeCover（黄果 AES 密文、海角 XOR 0x88 密文自动解密）后同时写入内存与磁盘。
 struct CoverImage: View {
     let urlString: String?
     @State private var image: UIImage?
@@ -331,7 +360,7 @@ struct CoverImage: View {
                 // 解密放后台：CryptoImage.decodeCover 是 AES 解密，.task 在主线程跑，
                 // 原来直接调等于主线程解密；解完再预渲染（同一次 detached，少一次 hop）。
                 let decodedImage = await Task.detached(priority: .userInitiated) { () -> (Data, UIImage)? in
-                    guard let decoded = CryptoImage.decodeCover(data),
+                    guard let decoded = CryptoImage.decodeCover(data, urlString: urlString),
                           let img = UIImage(data: decoded) else { return nil }
                     return (decoded, img.preparingForDisplay() ?? img)
                 }.value

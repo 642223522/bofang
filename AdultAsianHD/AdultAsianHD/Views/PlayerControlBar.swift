@@ -148,8 +148,8 @@ struct PlayerProgressSlider: View {
 struct PlayerControlBar: View {
     // 播放状态（真实状态驱动，不要用本地旗子猜）
     var isPlaying: Bool
-    /// 正在缓冲（等数据）：区别于用户点的暂停；为 true 时不显示 ▶，改显示转圈 +“缓冲中”。
-    /// 默认 false，WebView 播放器不传（它有自己的 statusText），直链播放器传 controller.isLoading。
+    /// 正在缓冲（等数据）：round #37 第 15 项起不再渲染任何东西（用户定：去掉
+    /// “缓冲中…”三个字和转圈）；参数保留（接口不动），调用方照常传 controller.isLoading。
     var isBuffering: Bool = false
     // 进度（showsProgress=false 时不显示进度条与时间，改显示 statusText）
     var currentTime: Double
@@ -186,21 +186,15 @@ struct PlayerControlBar: View {
             }
             HStack(spacing: 12) {
                 if showsProgress {
-                    if isBuffering {
-                        // 缓冲中：不要冒充暂停（▶ 会让人以为播停了、反复点播放）。
-                        // 转圈 +“缓冲中”才是真实状态；数据到了会自动续播。
-                        ProgressView()
-                            .tint(.white)
+                    // round #37 第 15 项：缓冲时也不换转圈，始终显示播放/暂停按钮
+                    //（“缓冲中…”和中央转圈一起去掉，不加任何替代提示）。
+                    Button(action: onPlayPause) {
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(.white)
                             .frame(width: 32, height: 32)
-                    } else {
-                        Button(action: onPlayPause) {
-                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 18))
-                                .foregroundColor(.white)
-                                .frame(width: 32, height: 32)
-                        }
-                        .buttonStyle(.plain)
                     }
+                    .buttonStyle(.plain)
                 }
 
                 if showsProgress {
@@ -208,11 +202,6 @@ struct PlayerControlBar: View {
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundColor(.white)
-                    if isBuffering {
-                        Text("缓冲中…")
-                            .font(.caption)
-                            .foregroundColor(.white.opacity(0.85))
-                    }
                 } else if let statusText {
                     Text(statusText)
                         .font(.caption)

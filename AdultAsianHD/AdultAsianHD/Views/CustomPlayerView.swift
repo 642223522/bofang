@@ -58,7 +58,8 @@ final class CustomPlayerController: ObservableObject {
     @Published var duration: Double = 0
     /// 已缓冲到的秒数（进度条浅灰段）。
     @Published var bufferedEnd: Double = 0
-    /// 正在等数据/缓冲（画面中央转圈）。
+    /// 正在等数据/缓冲（round #37 第 15 项起不再显示任何缓冲提示；此值只作
+    /// 内部状态与 isBuffering 参数用，不再渲染转圈或文字）。
     @Published var isLoading = false
     /// 控制条是否可见（播时 3 秒无操作自动藏，暂停时常显，点画面切换）。
     @Published var controlsVisible = true
@@ -555,14 +556,14 @@ final class CustomPlayerController: ObservableObject {
             isPlaying = false
             stallKickTask?.cancel()
             capLiftTask?.cancel()
-            // seek 在途时别把 isLoading 清掉（周期回调与转圈仍以 seek 状态为准）。
+            // seek 在途时别把 isLoading 清掉（周期回调与 isLoading 仍以 seek 状态为准）。
             if !isSeekingInFlight {
                 isLoading = false
             }
             // 暂停时控制条常显，不自动藏。
             controlsVisible = true
         case .waitingToPlayAtSpecifiedRate:
-            // 等数据/缓冲：不算在播（按钮显示“播放”），画面转圈。
+            // 等数据/缓冲：不算在播（按钮显示“播放”）；round #37 第 15 项起画面不再转圈。
             isPlaying = false
             isLoading = true
             // 等缓冲不算播稳：放开计时取消，播起来再重计。
@@ -1431,11 +1432,7 @@ struct CustomPlayerView: View {
         ZStack {
             PlayerLayerView(player: player)
                 .onTapGesture { controller.toggleControls() }
-            if controller.isLoading {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.2)
-            }
+            // round #37 第 15 项：中央转圈盖层去掉（连同“缓冲中…”一起删），不加替代提示。
             VStack {
                 Spacer()
                 if controller.controlsVisible {
@@ -1510,11 +1507,7 @@ struct FullscreenPlayerContent: View {
             PlayerLayerView(player: player)
                 .ignoresSafeArea()
                 .onTapGesture { controller.toggleControls() }
-            if controller.isLoading {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.2)
-            }
+            // round #37 第 15 项：中央转圈盖层去掉（连同“缓冲中…”一起删），不加替代提示。
             VStack {
                 Spacer()
                 if controller.controlsVisible {
