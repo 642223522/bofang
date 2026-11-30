@@ -920,8 +920,12 @@ final class CustomPlayerController: ObservableObject {
                     if hasFirstFrame { break }
                     if let since = readySince {
                         // 20 秒窗口从 ready 与最后有用字节较晚者起算（字节还在流就不判死）。
+                        // F25：有视频轨但层还没挂上——首帧状态未知，窗口不判死
+                        //（层挂上后恢复；层为 nil 的窗口短暂，若长期为 nil 说明视图已拆、
+                        // 代际守卫会停掉看门狗）。
                         let windowStart = max(since, lastUsefulByteAt)
-                        if now.timeIntervalSince(windowStart) >= 20 {
+                        if (!hasVideo || self.playerLayer != nil),
+                           now.timeIntervalSince(windowStart) >= 20 {
                             self.failNeverReady(item: item, reason: "起播已就绪但 20 秒没有首帧")
                             break
                         }
