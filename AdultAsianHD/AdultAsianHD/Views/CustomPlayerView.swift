@@ -944,8 +944,17 @@ final class CustomPlayerController: ObservableObject {
                 guard item.status == .unknown else { break }
                 // 空闲 15 秒判死——但有在途取回时不判（F2：预算 moov 单次取回
                 // 可长达 30 秒，期间 originBytes 不动；上限仍是 bound）。
+                // Round 2：12 秒超时且 0 字节的取回是停滞进展，不是“在途取回”——
+                // 最近一次零字节超时晚于最后有用字节时，在途取回不再压住
+                // 空闲规则（否则一连串 12 秒零字节超时会让 hasLiveFetch
+                // 永远为真、线路永远判不死）。15 秒数字不动。
+                let zeroByteTimeoutStall: Bool = {
+                    guard let loader = self.activeResourceLoader,
+                          let t = loader.lastZeroByteTimeoutAt else { return false }
+                    return t > lastUsefulByteAt
+                }()
                 if now.timeIntervalSince(lastUsefulByteAt) >= 15,
-                   !(self.activeResourceLoader?.hasLiveFetch ?? false) {
+                   (!(self.activeResourceLoader?.hasLiveFetch ?? false) || zeroByteTimeoutStall) {
                     self.failNeverReady(item: item, reason: "起播长时间没有进展（15 秒无数据）")
                     break
                 }
@@ -1142,7 +1151,7 @@ final class CustomPlayerController: ObservableObject {
         }
         let nsError = item.error as NSError?
         if nsError?.code == -12881 {
-            viewModel.markFailed("分片拉取失败（分片可能需要请求头，拦截器覆盖不了）", stage: .segmentFetch, failedURL: url)
+            viewModel.markFailed("播放数据拉取失败", stage: .segmentFetch, failedURL: url)
             return
         }
         // HTTP 状态码从 errorLog 取（404 这类 HTTP 失败 errorStatusCode 就是状态码，
