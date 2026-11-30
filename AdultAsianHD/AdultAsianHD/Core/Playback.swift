@@ -401,6 +401,9 @@ final class PlayerViewModel: ObservableObject {
     @Published var loadingStage: LoadingStage = .resolving
     @Published var loadingProgressBytes: Int64 = 0
     @Published var loadingProgressTotalBytes: Int64?
+    /// F12：本线起播时刻（setCurrent 时置）——看门狗的绝对上限从这里起算，
+    /// 不是从 replaceItem 起（解析/预取的几秒也要算进去）。
+    private(set) var lineStartupAt = Date()
     /// MP4 修复 H6：DetailView 的状态文案（阶段 + 真实字节进度；无假百分比）。
     var loadingStatusText: String {
         switch loadingStage {
@@ -459,6 +462,13 @@ final class PlayerViewModel: ObservableObject {
     /// 密钥层试过、播单/分片层就不再试，反之亦然（round #37 第 5 项 A 档）。
     /// play(item:)/stop() 时清掉（新片/新一集重新算）。
     private var recastAttemptedURLs: Set<String> = []
+    /// F3：起播期（H5）重铸链计数——按重铸入口 link 计，每 link 最多 2 次。
+    /// 每重铸一次都现铸出新 URL 字符串，per-URL once-set 永远绑不住链，
+    /// 不封顶会无限重铸烧预算。播中分支不走这个计数（不封顶，沿用旧行为）。
+    /// 取舍：link 按片/集计——同一片换线也共享这 2 次额度；
+    /// 2 次用完后第三次起播烧完走正常梯子终端，不再重铸。
+    /// play(item:host:) 时清掉（新片/新一集重新算）。
+    private var startupRecastCountByLink: [String: Int] = [:]
     /// 待消费的重铸续播点（C-P1c）：只有 attemptNonKeyRecast 成功、切到重铸线时才置
     ///（秒数 + 重铸线 URL 一起记；控制器 load() 只在加载的 URL 就是这条重铸线时
     /// 才消费一次）。重铸失败时不置——梯子线从 0:00 起；新会话时控制器清掉。
@@ -1177,6 +1187,8 @@ final class PlayerViewModel: ObservableObject {
         loadingStage = .resolving
         loadingProgressBytes = 0
         loadingProgressTotalBytes = nil
+        // F12：本线起播时刻——看门狗上限从这里起算。
+        lineStartupAt = Date()
         failureReason = nil
         return true
     }
@@ -1384,6 +1396,7 @@ final class PlayerViewModel: ObservableObject {
         triedEngineFallbacks = []
         expiredTokenURLs = []
         recastAttemptedURLs = []
+        startupRecastCountByLink = [:]
         // item 7④：播单原文缓存随新片清掉（新片的线是新现铸的地址、旧 token
         // 已失效）；proxyForcedHosts 不清——棘轮是会话级的，同一会话内
         // 判死过的 host 换片也不再直连试错。
@@ -1841,15 +1854,21 @@ final class PlayerViewModel: ObservableObject {
             // 单飞：markFailed 跑在 @MainActor 上；once-set 与 failedURLs 的
             // 插入都在任何 await 之前同步发生——并发的第二次调用要么被顶部的
             // failedURLs guard 吞掉，要么被 !recastAttemptedURLs.contains 挡住。
+            // F3：起播重铸链封顶——每 link 最多 2 次（startupRecastCountByLink），
+            // 第三次起播烧完走正常梯子终端，不再重铸（每重铸一次现铸出新 URL，
+            // per-URL once-set 绑不住链）。播中分支不封顶。
+            let recastLink = currentRecastLink ?? currentItemLink
             if (ownHttpStatusCode == 403 || ownHttpStatusCode == 401),
                failureStage != .keyFetch,
                status != .playing,
                let currentURL,
                resourceLoader?.isBurned(url: currentURL) == true,
-               let link = currentRecastLink ?? currentItemLink,
+               let link = recastLink,
                let host = currentHost,
                !recastAttemptedURLs.contains(current),
-               !expiredTokenURLs.contains(current) {
+               !expiredTokenURLs.contains(current),
+               (startupRecastCountByLink[link] ?? 0) < 2 {
+                startupRecastCountByLink[link] = (startupRecastCountByLink[link] ?? 0) + 1
                 recastAttemptedURLs.insert(current)
                 failedURLs.insert(current)
                 status = .loading
@@ -2130,6 +2149,7 @@ final class PlayerViewModel: ObservableObject {
         triedEngineFallbacks = []
         expiredTokenURLs = []
         recastAttemptedURLs = []
+        startupRecastCountByLink = [:]
         // item 7④：停播清播单原文缓存（同 play()）；proxyForcedHosts 不清。
         playlistCache.clear()
         currentItemLink = nil
