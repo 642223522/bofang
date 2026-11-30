@@ -317,7 +317,11 @@ final class DoHFallbackClient: @unchecked Sendable {
         cookieScope: String? = nil,
         maxBytes: Int? = nil,
         /// MP4 修复 H0：false 时重定向原样返回 3xx + Location，不跟随。
-        followRedirects: Bool = true
+        followRedirects: Bool = true,
+        /// F15：单发——只试一个 IP（不换 IP 重试）、只走一跳（不跟重定向）。
+        /// 分支 1/2 单发时由 data() 传 true；失败直接抛，
+        /// 不再由 DoH 客户端内部换 IP/跳步兜底。
+        singleShot: Bool = false
     ) async throws -> (data: Data, response: HTTPURLResponse, remoteIP: String) {
         // item 10 策略 A：入口按调用方 scope 播种仓 cookie（加法；请求头里的
         // 显式 Cookie 优先）。播种进“原始请求”本身——redirectRequest 的种子
@@ -352,7 +356,8 @@ final class DoHFallbackClient: @unchecked Sendable {
             if err is CancellationError || !sawResponse { return err }
             return DoHResponseStartedFailure(underlying: err)
         }
-        for _ in 0..<6 {
+        // F15 单发：只走一跳（不跟重定向、不续取）。
+        for _ in 0..<(singleShot ? 1 : 6) {
             guard let url = currentReq.url,
                   url.scheme?.lowercased() == "https",
                   let host = url.host, !host.isEmpty else {
@@ -422,7 +427,8 @@ final class DoHFallbackClient: @unchecked Sendable {
 
                 var lastError: Error = URLError(.cannotConnectToHost)
                 var succeeded: (Data, HTTPURLResponse, String, [String])?
-                let candidates = Array(ips.prefix(4))
+                // F15 单发：只试第一个 IP（不换 IP 重试）。
+                let candidates = Array(ips.prefix(singleShot ? 1 : 4))
                 for (index, ip) in candidates.enumerated() {
                     if Task.isCancelled { throw CancellationError() }
                     guard remaining() > 0 else { throw finishError(URLError(.timedOut)) }
@@ -480,7 +486,8 @@ final class DoHFallbackClient: @unchecked Sendable {
             // 处理 301/302/303/307/308 重定向
             // MP4 修复 H0：不跟随时直接返回本跳的 3xx 响应（调用方读 Location），
             // 不建下一跳（签名 URL 的预算就靠这一次省下来）。
-            if followRedirects, let nextReq = Self.redirectRequest(
+            // F15 单发：不跟重定向——本跳的 3xx 直接返回。
+            if followRedirects, !singleShot, let nextReq = Self.redirectRequest(
                 after: hop.response,
                 from: currentReq,
                 originURL: originURL,

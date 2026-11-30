@@ -18,8 +18,11 @@ enum MP4MoovParser {
     /// 或 box 尺寸异常）——调用方只留头，不阻塞起播。
     static func moovRange(in head: Data, fileLength: Int? = nil) -> Range<Int>? {
         var offset = 0
-        // 最后见到的有限 mdat 的末尾（walk 到头尾时 moov 就从这里开始，
-        // 若中间又见到别的 box 就清掉——moov 只可能紧跟最后一个 mdat）。
+        // 最后见到的有限 mdat 的末尾（walk 到头尾时 moov 就从这里开始）。
+        // F9：只在 mdat 时更新、moof 时清掉；free/skip/wide/meta 等填充/
+        // 元数据 box 不清——尾部候选是“最后一个 mdat 的末尾”，填充不改变它。
+        // （旧代码是“非 mdat 即清”，小 mdat + free + 卡在 64KB 边界的 moov
+        // 头会把尾部候选丢掉。）
         var lastMdatEnd: Int?
         while offset + 8 <= head.count {
             var size = Int(u32(head, at: offset) ?? 0)
@@ -48,9 +51,13 @@ enum MP4MoovParser {
             guard size >= headerSize else { return nil }
             let next = offset.addingReportingOverflow(size)
             guard !next.overflow else { return nil }
-            // MP4 修复 H1：只记最后一个 mdat 的末尾（其后若还有别的 box，
-            // moov 就不在 mdat 后面了，清掉）。
-            lastMdatEnd = (type == "mdat") ? next.partialValue : nil
+            // F9：只记最后一个 mdat 的末尾；moof（fMP4 分片）出现时清掉——
+            // moof 后不可能直接跟 moov。free/skip/wide/meta 等不碰它。
+            if type == "mdat" {
+                lastMdatEnd = next.partialValue
+            } else if type == "moof" {
+                lastMdatEnd = nil
+            }
             offset = next.partialValue
         }
         // MP4 修复 H1：walk 到头尾、最后是有限 mdat——moov 在文件尾。
@@ -75,28 +82,51 @@ enum MP4MoovParser {
     /// 尾部后缀里的 moov box 定位（MP4 修复 H1 回退：head walk 推不出
     /// range 时用——mdat size==0 / 多 mdat / fMP4 / 非法边界）。
     /// suffix: 文件尾一段字节；suffixStart: 它在文件里的起始偏移；
-    /// fileLength: 文件总长。扫 "moov" box 头（前 4 字节 size 须合法且
-    /// box 落在文件内），返回 moov 的文件范围；找不到返回 nil。
-    /// 误报可能（"moov" 四字节恰好出现在媒体数据里）：尺寸校验挡掉大
-    /// 多数，剩下的由调用方的 stbl 解析挡（解析失败即无 moov 信息）。
+    /// fileLength: 文件总长。扫 "moov" box 头，返回 moov 的文件范围；
+    /// 找不到返回 nil。
+    /// F11：候选须过 validatedMoovRange（内含 mvhd 或 trak 子 box 才认）——
+    /// 媒体数据里偶然撞上 "moov" 四字节时，尺寸校验挡不掉的余量由它挡；
+    /// 假候选一旦接受会停掉 4MB→8MB 的渐进、还会把假 range 推进缓存。
     static func moovRangeFromTailSuffix(_ suffix: Data, suffixStart: Int, fileLength: Int) -> Range<Int>? {
         guard suffix.count >= 8, suffixStart >= 0, fileLength > suffixStart else { return nil }
         // "moov" 类型字段至少从偏移 4 起（前面 4 字节是 box 尺寸）。
         var q = 4
         while q + 4 <= suffix.count {
-            if boxType(suffix, at: q - 4) == "moov",
-               let size = u32(suffix, at: q - 4),
-               size >= 8 {
+            if boxType(suffix, at: q - 4) == "moov" {
                 let (boxStart, startOverflow) = suffixStart.addingReportingOverflow(q - 4)
                 guard !startOverflow else { return nil }
-                let (end, endOverflow) = boxStart.addingReportingOverflow(Int(size))
-                if !endOverflow, end <= fileLength, end > boxStart {
-                    return boxStart..<end
+                if let range = validatedMoovRange(suffix, boxStart: boxStart, suffixStart: suffixStart, fileLength: fileLength) {
+                    return range
                 }
             }
             q += 1
         }
         return nil
+    }
+
+    /// 候选 moov 校验（F11）：返回校验过的 moov 文件范围，nil = 不是真 moov。
+    /// 要求内含 mvhd 或 trak 子 box（mvhd 是 moov 的第一个子 box，trak 随后）；
+    /// largesize（size==1）读 u64 真实尺寸，不再按 1 字节算。
+    private static func validatedMoovRange(_ suffix: Data, boxStart: Int, suffixStart: Int, fileLength: Int) -> Range<Int>? {
+        let local = boxStart - suffixStart
+        guard local >= 0, local + 8 <= suffix.count else { return nil }
+        var size = Int(u32(suffix, at: local) ?? 0)
+        var headerSize = 8
+        if size == 1 {
+            guard let large = u64(suffix, at: local + 8),
+                  large <= UInt64(Int.max), large >= 16 else { return nil }
+            size = Int(large)
+            headerSize = 16
+        }
+        guard size >= headerSize else { return nil }
+        let (end, overflow) = boxStart.addingReportingOverflow(size)
+        guard !overflow, end > boxStart, end <= fileLength else { return nil }
+        let bodyStart = local + headerSize
+        let bodyEnd = local + size
+        guard bodyEnd <= suffix.count, bodyEnd > bodyStart else { return nil }
+        guard !childBoxes(of: suffix, range: bodyStart..<bodyEnd, type: "mvhd").isEmpty
+            || !childBoxes(of: suffix, range: bodyStart..<bodyEnd, type: "trak").isEmpty else { return nil }
+        return boxStart..<end
     }
 
     /// moov box 内第一个关键帧样本的文件字节范围。

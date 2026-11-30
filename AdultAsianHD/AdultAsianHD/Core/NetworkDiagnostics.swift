@@ -960,10 +960,15 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
     ///（item 10）：调用方模块 id，DoH 侧按该 scope 播种/写仓，nil = 不沾仓。
     /// followRedirects（MP4 修复 H0）：false 时重定向原样返回 3xx + Location，
     /// 不发跟随请求（模块铸签请求用）。
-    /// singleShot（MP4 修复 H0）：true 时恰好一次真实 HTTP 请求——跳过
-    /// Branch 1/2（DoH/传输路径各有自己的重试/故障转移语义，会把一次
-    /// 请求变成多次），Branch 3 里也不做残留 socket 重试、-1002 救援、
-    /// 传输兜底。预算 URL（签名里带 limit=）用它；普通请求不用。
+    /// singleShot（MP4 修复 H0）：true 时恰好一次真实 HTTP 请求——Branch 3
+    /// 里不做残留 socket 重试、-1002 救援、传输兜底；F15 起 Branch 1/2 也
+    /// 只做一次不 failover（失败直接抛，不落到下一分支、不清闸、不撤销偏好），
+    /// 而不是像原来那样跳过它们（跳过会把强制/DoH host 的预算 URL 推给
+    /// URLSession——那条路对这些 host 本来就不可靠）。预算 URL（签名里带
+    /// limit=）用它；普通请求不用。
+    /// PAC-only 例外：NWConnection 执行不了 JS PAC，Branch 1 根本跑不起来，
+    /// 仍走 Branch 3 的 URLSession（它原生处理 PAC；单发性质不变——
+    /// Branch 3 单发失败即抛，不重试）。
     func data(
         for rawRequest: URLRequest,
         source: String,
@@ -1025,10 +1030,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         // 1. 强制 host（已知 URLSession 不可靠）与熔断 host：代理感知 NWConnection。
         // PAC-only 时 NWConnection 执行不了 JS PAC，回落系统 URLSession。
         // 只对 https（DoH 客户端只做 https；http 请求直接走 URLSession）。
-        // MP4 修复 H0：singleShot 时跳过本分支——传输路径的故障转移会把
-        // 一次请求变成多次，预算 URL 不走这里。
+        // F15：singleShot 时也走本分支（不跳过）——一次传输尝试，失败直接抛，
+        // 不清闸、不撤销偏好、不落到下一分支（落到下一分支就是第二次请求）。
         if !hasStreamBody,
-           !singleShot,
            url.scheme?.lowercased() == "https",
            isForcedTransportHost(url.host) || isBreakerTripped(host: url.host) {
             if !proxy.isPACOnly {
@@ -1051,7 +1055,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                         preserveResponseStarted: true,
                         cookieScope: cookieScope,
                         maxBytes: effectiveTier.cap,
-                        followRedirects: followRedirects
+                        followRedirects: followRedirects,
+                        singleShot: singleShot
                     )
                 } catch let failure as DoHResponseStartedFailure {
                     // R5-4e：已收到响应头后 body 失败——直接抛原错，不清闸、
@@ -1060,6 +1065,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 } catch {
                     if error is CancellationError { throw error }
                     if isForcedTransportHost(url.host) { throw error }
+                    // F15：单发失败直接抛——不清闸、不撤销、不落到下一分支。
+                    if singleShot { throw error }
                     // R7-3：预算守卫从入口移到这里（与 Branch 2 对齐）——
                     // 预算耗尽（<=0.2s）时直接抛 DoH 原错，不清闸、不撤销、
                     // 不回退（回退只会起一个 0ms 的 URLSession 任务，记一条
@@ -1078,9 +1085,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         //（远程解析本来就是干净的），走 URLSession。
         //（系统 DNS 给的是被污染的 Facebook IP，TCP 黑洞 12 秒。）
         // R5-12/R6-6：Branch 1 已试过传输（triedTransport）时不再重复试。
-        // MP4 修复 H0：singleShot 时跳过本分支（同 Branch 1 的理由）。
+        // F15：singleShot 时也走本分支（不跳过）——一次 DoH 尝试，失败直接抛，
+        // 不撤销偏好、不落到 Branch 3（落下去就是第二次请求）。
         if !hasStreamBody,
-           !singleShot,
            !triedTransport,
            proxy == .none,
            url.scheme?.lowercased() == "https",
@@ -1095,11 +1102,13 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             let prefRevision = DoHFallbackClient.shared.doHPreferenceSnapshot(for: url.host)
             triedTransport = true
             do {
-                return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: max(0, deadline.timeIntervalSinceNow), preserveResponseStarted: true, cookieScope: cookieScope, maxBytes: effectiveTier.cap, followRedirects: followRedirects)
+                return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: max(0, deadline.timeIntervalSinceNow), preserveResponseStarted: true, cookieScope: cookieScope, maxBytes: effectiveTier.cap, followRedirects: followRedirects, singleShot: singleShot)
             } catch let failure as DoHResponseStartedFailure {
                 throw failure.underlying
             } catch {
                 if error is CancellationError { throw error }
+                // F15：单发失败直接抛——不撤销偏好、不落到 Branch 3。
+                if singleShot { throw error }
                 if deadline.timeIntervalSinceNow <= 0.2 { throw error }
                 if let snap = prefRevision {
                     DoHFallbackClient.shared.removeDoHPreferred(host: url.host, ifGeneration: snap.generation, ifRevision: snap.revision)
@@ -1598,13 +1607,16 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         cookieScope: String? = nil,
         maxBytes: Int? = nil,
         /// MP4 修复 H0：false 时重定向原样返回，不跟随（透传给 DoH 客户端）。
-        followRedirects: Bool = true
+        followRedirects: Bool = true,
+        /// F15：单发——DoH 客户端只试一个 IP、一跳（见 DoHFallbackClient.perform），
+        /// 不做 IP 轮询与重定向跟随。
+        singleShot: Bool = false
     ) async throws -> (Data, URLResponse) {
         switch proxy {
         case .none:
-            return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes, followRedirects: followRedirects)
+            return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes, followRedirects: followRedirects, singleShot: singleShot)
         case .http, .socks5:
-            return try await performViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes, followRedirects: followRedirects)
+            return try await performViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes, followRedirects: followRedirects, singleShot: singleShot)
         case .pacOnly:
             throw URLError(.unsupportedURL)
         }
@@ -1625,7 +1637,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         cookieScope: String? = nil,
         maxBytes: Int? = nil,
         /// MP4 修复 H0：false 时重定向原样返回，不跟随（透传给 DoH 客户端）。
-        followRedirects: Bool = true
+        followRedirects: Bool = true,
+        /// F15：单发——DoH 客户端只试一个 IP、一跳。
+        singleShot: Bool = false
     ) async throws -> (Data, URLResponse) {
         let started = Date()
         let networkClassAtStart = PlaybackLedger.networkClass
@@ -1639,7 +1653,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 timeout: timeout,
                 cookieScope: cookieScope,
                 maxBytes: maxBytes,
-                followRedirects: followRedirects
+                followRedirects: followRedirects,
+                singleShot: singleShot
             )
             // item 12 事后兜底（DoH 路已在 driveConnection 里流中强制，
             // 这里是第二道——maxBytes 忘传时也不让超限体漏出去）。
@@ -1682,7 +1697,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         cookieScope: String? = nil,
         maxBytes: Int? = nil,
         /// MP4 修复 H0：false 时重定向原样返回，不跟随（透传给 DoH 客户端）。
-        followRedirects: Bool = true
+        followRedirects: Bool = true,
+        /// F15：单发——DoH 客户端只试一个 IP、一跳。
+        singleShot: Bool = false
     ) async throws -> (Data, URLResponse) {
         let started = Date()
         do {
@@ -1693,7 +1710,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 viaProxy: proxy,
                 cookieScope: cookieScope,
                 maxBytes: maxBytes,
-                followRedirects: followRedirects
+                followRedirects: followRedirects,
+                singleShot: singleShot
             )
             // item 12 事后兜底（同 performViaDoH）。
             if let maxBytes, data.count > maxBytes {

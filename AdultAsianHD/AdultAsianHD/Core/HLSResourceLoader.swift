@@ -139,6 +139,23 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// MP4 修复 H4：预取算出的 moov 范围（按入口 URL 记；head walk 或
     /// 尾部渐进发现定下来后记）。看门狗的剩余 moov 字节从这里算。
     private var _moovRangeForURL: [String: Range<Int>] = [:]
+    /// F1：预取算出的首关键帧范围（按入口 URL 记；moov 解析出 keyRange 后记）。
+    /// waitForPrefetchCoverage 据此判断某媒体 range 是不是预取会取的首关键帧。
+    private var _prefetchKeyRangeForURL: [String: Range<Int>] = [:]
+    /// F1：预取当前步（0=头，1=moov，2=首关键帧，3=完成）：waitForPrefetchCoverage
+    /// 据此判断某 range 是否还可能由预取取到（步已过则不等）。
+    private var _prefetchStep: [String: Int] = [:]
+    /// F1：预取在途的区间（按入口 URL 记）：某段正在被预取取回时，handle()
+    /// 的同 range 请求等它，不重复取。
+    private var _inflightPrefetchRanges: [String: [Range<Int>]] = [:]
+    /// F2：在途 fetch() 计数——看门狗的空闲规则认它（有在途取回时不判空闲死；
+    /// 上限仍是 bound）。fetch() 是 loader 全部上游取回的 choke 点。
+    private var _liveFetchCount = 0
+    /// F16：loader 已死（cancelAllPending 置位）：死后 handle()/fetch() 不再发
+    /// 上游请求——旧 item 在重铸完成前还挂着，AVPlayer 重试循环会一直调
+    /// handle()，不拦就会在重铸窗口里继续烧预算。loader 是每线新建的，
+    /// 死标记随 loader 丢弃，不用复位。
+    private var _dead = false
     /// 入口 URL（第一次 handle 的 URL）：只有入口本身是 MP4 单文件时才预取，
     /// 分片/密钥进来不预取（分片正常不走 delegate，来了也是兜底）。
     private var entryURL: URL?
@@ -160,18 +177,132 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         return requestBook
     }
 
-    /// MP4 修复 H3：该 URL 是否已烧完预算（连续 2 次 403）。
+    /// F7/F8：该 URL 是否已烧完预算。两条任一即烧：
+    /// ① 连续 2 次 403；② limit=N（0 < N ≤ 16 的数值，见 budgetLimit）且
+    /// 已发请求数 ≥ N 且见过至少 1 次 403——健康路径恰好用 N 次（头+moov+
+    /// 首媒体），第 N+1 次 403 就是预算烧完，不必等第二次 403。
     func isBurned(url: URL) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (_budgetLedger[url.absoluteString]?.consecutive403 ?? 0) >= 2
+        guard let entry = _budgetLedger[url.absoluteString] else { return false }
+        if entry.consecutive403 >= 2 { return true }
+        if let limit = Self.budgetLimit(for: url),
+           entry.requestsIssued >= limit, entry.consecutive403 >= 1 { return true }
+        return false
+    }
+
+    /// F8：预算 URL 的 limit 值——签名里 limit=N 且 0 < N ≤ 16 的数值才算。
+    /// 节流值/分页（如 limit=50）与非数值 limit 不算预算：误伤的 URL 会
+    /// 失去重定向、重试与 DoH。VJAV 的 ahcdn 签名是 limit=3，在范围内。
+    /// F7 的 requestsIssued ≥ limit 判烧也用它。
+    static func budgetLimit(for url: URL) -> Int? {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        for item in items where item.name == "limit" {
+            if let raw = item.value, let n = Int(raw), n > 0, n <= 16 { return n }
+        }
+        return nil
     }
 
     /// MP4 修复 H3：预算 URL——签名里带 limit= 参数的媒体 URL（如 VJAV 的
     /// ahcdn 签名，只许 N 次请求）。这类 URL 的每次真实 HTTP 请求都烧预算。
     static func isBudgetURL(_ url: URL) -> Bool {
-        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
-        return items.contains { $0.name == "limit" }
+        budgetLimit(for: url) != nil
+    }
+
+    /// F1/F6：预取算出的 moov 范围（线程安全读；nil = 还没定位）。
+    func moovRange(for url: URL) -> Range<Int>? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _moovRangeForURL[url.absoluteString]
+    }
+
+    /// F2：是否有在途的上游取回（线程安全读）。看门狗的空闲规则用。
+    var hasLiveFetch: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _liveFetchCount > 0
+    }
+
+    /// F16：loader 是否已死（线程安全读）。
+    var isDead: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _dead
+    }
+
+    // MARK: - F1 预取状态同步 helper（async 里不直接调 stateLock.lock()，
+    // Swift 6 下 NSLock 在异步上下文不可用；包一层同步函数）
+
+    /// 预取是否已为该 URL 启动过（去重表里有）。
+    private func hasPrefetch(_ key: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return prefetchedMP4URLs.contains(key)
+    }
+
+    /// 预取是否已跑完（成功或失败都记）。
+    private func isPrefetchCompleted(_ key: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return prefetchCompletedURLs.contains(key)
+    }
+
+    /// 记一笔预取已跑完。
+    private func markPrefetchCompleted(_ key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        prefetchCompletedURLs.insert(key)
+    }
+
+    /// 预取当前步（0=头，1=moov，2=首关键帧，3=完成；未知=0）。
+    private func prefetchStep(for key: String) -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _prefetchStep[key] ?? 0
+    }
+
+    private func setPrefetchStep(_ step: Int, for key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _prefetchStep[key] = step
+    }
+
+    /// 预取算出的首关键帧范围（nil = 还没算出来）。
+    private func prefetchKeyRange(for key: String) -> Range<Int>? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _prefetchKeyRangeForURL[key]
+    }
+
+    private func setPrefetchKeyRange(_ range: Range<Int>?, for key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _prefetchKeyRangeForURL[key] = range
+    }
+
+    /// 记一笔在途预取区间。
+    private func markPrefetchRangeInflight(key: String, range: Range<Int>) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _inflightPrefetchRanges[key, default: []].append(range)
+    }
+
+    /// 销一笔在途预取区间。
+    private func unmarkPrefetchRangeInflight(key: String, range: Range<Int>) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _inflightPrefetchRanges[key]?.removeAll { $0 == range }
+        if _inflightPrefetchRanges[key]?.isEmpty == true {
+            _inflightPrefetchRanges[key] = nil
+        }
+    }
+
+    /// 是否有在途预取区间与该 range 重叠。
+    private func prefetchInflightOverlaps(key: String, range: Range<Int>) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let list = _inflightPrefetchRanges[key] else { return false }
+        return list.contains { $0.overlaps(range) }
     }
 
     /// MP4 修复 H3：起源进展信号（线程安全读）——本次 loader 经 fetch()
@@ -189,27 +320,36 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     /// MP4 修复 H4：起播还差多少 moov 字节（nil = 不知道——moov 还没定位
     /// 或不是预取线）。看门狗的自适应上限用它。
+    /// F19：先读 range、放锁、再调 rangeCache.cachedBytes——拿着 stateLock
+    /// 调另一个锁的对象有锁序风险。
     func remainingMoovBytes(for url: URL) -> Int? {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        guard let range = _moovRangeForURL[url.absoluteString] else { return nil }
+        let range = _moovRangeForURL[url.absoluteString]
+        stateLock.unlock()
+        guard let range else { return nil }
         let cached = rangeCache.cachedBytes(url: url.absoluteString, range: range)
         return max(0, range.count - cached)
     }
 
     /// MP4 修复 H6：该 URL 已知的总文件长（预取从 Content-Range / Content-Length
     /// 学到；nil = 还不知道）。DetailView 的起播进度“x MB / y MB”用。
-    func cachedTotalLength(for url: URL) -> Int? {
-        rangeCache.totalLength(for: url.absoluteString)
+    /// F21：返回 Int64?——调用方 loadingProgressTotalBytes 是 Int64?，
+    /// Int? 赋给 Int64? 不隐式转换（构建 #108 的编译错就是它）。
+    func cachedTotalLength(for url: URL) -> Int64? {
+        rangeCache.totalLength(for: url.absoluteString).map { Int64($0) }
     }
 
     /// MP4 修复 H4：取消全部在途任务（预取 + 全部 handle 任务）。
     /// 看门狗判死线时调——旧请求的晚到回调不能再写回新线（generation 守卫
     /// 是第二道，这里是第一道）。分片代理不归这里管（loader 拥有，deinit 才停）。
+    /// F16：同时置 _dead——旧 item 在重铸完成前还挂着，AVPlayer 重试循环
+    /// 会一直调 handle()，死后 handle()/fetch() 直接以 cancelled 收尾，
+    /// 不再发上游请求（重铸窗口里继续烧预算就没意义了）。
     func cancelAllPending() {
         stateLock.lock()
         let pending = Array(tasks.values)
         let prefetch = prefetchTask
+        _dead = true
         stateLock.unlock()
         for task in pending { task.cancel() }
         prefetch?.cancel()
@@ -217,6 +357,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     /// MP4 修复 H3：记一次预算取回（只在拿到响应时记；传输层抛错不记——
     /// 请求可能没到源站，记了会虚烧预算）。
+    /// F7：consecutive403 的语义是“连续两次 403”——任何非 403 的 HTTP
+    /// 响应（404/401/3xx/5xx/2xx）都清零；nil（没收到 HTTP 响应，如传输
+    /// 层失败）不算一次 HTTP 结果，不清。
     private func recordBudgetFetch(url: URL, statusCode: Int?) {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -224,7 +367,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         entry.requestsIssued += 1
         if statusCode == 403 {
             entry.consecutive403 += 1
-        } else if let code = statusCode, (200...299).contains(code) {
+        } else if statusCode != nil {
             entry.consecutive403 = 0
         }
         _budgetLedger[url.absoluteString] = entry
@@ -470,6 +613,14 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     private func handle(loadingRequest: AVAssetResourceLoadingRequest, originalURL: URL) async {
         if Task.isCancelled { return }
+        // F16：loader 已死（看门狗判死后 cancelAllPending 置位）——旧 item
+        // 在重铸完成前还挂着，AVPlayer 重试循环会一直调 handle()，直接以
+        // cancelled 收尾，不再发上游请求。放 clearFailure 之前：死 loader
+        // 不再读写失败证据。
+        if isDead {
+            loadingRequest.finishLoading(with: URLError(.cancelled))
+            return
+        }
         // R9-1（ChatGPT P2-1 的缓存命中一半）：新的 loadingRequest 就是
         // 该 URL 的一次新尝试——本次尝试的证据从零开始，先清掉旧条目。
         // 这覆盖下面两处缓存命中早返（key 缓存、range 缓存）与播单缓存命
@@ -503,10 +654,26 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         let isEntryMedia = isEntryMediaURL(originalURL)
         if !isKey, !isPlaylistURL, isEntryMedia {
             kickFirstFramePrefetchIfNeeded(for: originalURL)
-            // MP4 修复 H2：预算 URL 的单飞——预取在途时等头落袋再读缓存，
-            // 免得 handle() 与预取各取一次头 64KB（烧一次预算）。
-            if Self.isBudgetURL(originalURL) {
-                await waitForPrefetchHeadIfNeeded(for: originalURL)
+            // F1：预取覆盖等待（推广到任意 range，不只头 64KB）——预取在途时
+            // handle() 不自己再取一份。预算 URL 上重复取就是原始 bug 重现
+            //（head#1 + 预取 moov#2 + handle moov#3，媒体#4 403）；非预算
+            // URL 上也是瓶颈链路上下两遍。只等入口媒体的定长 Range 请求；
+            // 整文件请求（range nil）预取盖不住，不等。
+            if let range {
+                let waitRange: Range<Int>?
+                if let length = range.length {
+                    // offset + length 溢出按无等待处理（requestedRange 已保证
+                    // length > 0，但 offset + length 仍可能溢出——不 trap）。
+                    let (end, overflow) = range.offset.addingReportingOverflow(length)
+                    waitRange = overflow ? nil : range.offset..<end
+                } else if let total = rangeCache.totalLength(for: originalURL.absoluteString) {
+                    waitRange = range.offset..<total
+                } else {
+                    waitRange = nil
+                }
+                if let waitRange {
+                    await waitForPrefetchCoverage(for: originalURL, range: waitRange)
+                }
             }
         }
         // item 14：区间缓存命中——预取到的 moov/首关键帧区间完整覆盖本次
@@ -659,7 +826,18 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         return RequestedRange(offset: offset, length: length)
     }
 
-    private func fetch(url: URL, range: RequestedRange?, tier: ResponseSizeTier = .playlist) async throws -> (Data, URLResponse) {
+    private func fetch(url: URL, range: RequestedRange?, tier: ResponseSizeTier = .playlist, timeout: TimeInterval = 12) async throws -> (Data, URLResponse) {
+        // F16：死 loader 不发请求（见 cancelAllPending）。
+        if isDead { throw URLError(.cancelled) }
+        // F2：在途计数——看门狗的空闲规则认它（有在途取回时不判空闲死）。
+        stateLock.lock()
+        _liveFetchCount += 1
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            _liveFetchCount -= 1
+            stateLock.unlock()
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
@@ -693,12 +871,14 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         // MP4 修复 H2/H3：预算 URL（签名里带 limit=）走单发、不跟随——
         // 一次 fetch() 最多发一个真实 HTTP 请求（透明重试与重定向跟随
         // 都会烧预算）；非预算 URL 保持原样。
+        // F2：timeout 由调用方定（预算 moov 按长度放大，见 prefetchFirstFrame；
+        // 默认 12 秒）。data() 内部钳制到 30 秒。
         let isBudget = Self.isBudgetURL(url)
         let result = try await DiagnosticHTTPClient.shared.data(
             for: request,
             source: "hlsloader",
             preservedHeaders: sentHeaders,
-            timeout: 12,
+            timeout: timeout,
             tier: tier,
             cookieScope: cookieScope,
             followRedirects: !isBudget,
@@ -778,32 +958,61 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     func warm(url: URL) {
         let ext = url.pathExtension.lowercased()
         guard ext == "mp4" || ext == "m4v" || ext == "m4s" else { return }
-        kickFirstFramePrefetchIfNeeded(for: url)
+        // F20：key 与 handle() 同一归一化——handle() 的 key 是
+        // originalURL(loaderURL(url))（CustomPlayerView 建 asset 时只换
+        // scheme 再拼回）；warm() 直接用原串时，query 若被 URLComponents
+        // 重编码，两边 key 差一个字符，去重与缓存全失效，limit=3 上多一次请求。
+        let normalized = Self.originalURL(for: Self.loaderURL(for: url))
+        kickFirstFramePrefetchIfNeeded(for: normalized)
     }
 
-    /// MP4 修复 H2：单飞（只对预算 URL）——预取在途时，handle() 的头请求
-    /// 等预取的头先落袋（最多等 13 秒，约一次 fetch 超时 + 余量），再读缓存；
-    /// 预取跑完仍无头（失败）或超时则自己取。只等头（64KB），不等 moov——
-    /// moov 大，handle() 的后续请求自有缓存命中兜底。这样头 64KB 只发一次
-    ///（预算 URL 上省一次请求）。非预算 URL 不等（重复取头只是多一次请求，
-    /// 不烧预算）。
-    private func waitForPrefetchHeadIfNeeded(for url: URL) async {
+    /// F1：预取覆盖等待（推广到任意 range，不只头 64KB）——handle() 的入口
+    /// 媒体请求在预取在途时等一等，免得与预取重复取同一段。
+    /// 退出条件（任一即回）：缓存已覆盖该 range；预取已跑完；预取步已过
+    /// 该 range 对应的步（不会再取）；预取永远不取该 range（如非首关键帧
+    /// 的媒体区）；在途没有重叠区间且步未到时继续等；取消；35 秒到。
+    /// 35 秒：预算 moov 的放大超时最长 30 秒（见 fetch 超时缩放），
+    /// 非预算分块 moov 每块 ≤1MB/12 秒——35 秒盖住一次完整预取的常见耗时；
+    /// 预取失败时完成标记会提前放行，不会傻等满 35 秒。
+    private func waitForPrefetchCoverage(for url: URL, range: Range<Int>) async {
         let key = url.absoluteString
-        stateLock.lock()
-        let hasPrefetch = prefetchedMP4URLs.contains(key)
-        stateLock.unlock()
-        guard hasPrefetch else { return }
-        if rangeCache.data(url: key, range: 0..<65536) != nil { return }
-        let deadline = Date().addingTimeInterval(13)
+        guard hasPrefetch(key) else { return }
+        if rangeCache.cachedBytes(url: key, range: range) >= range.count { return }
+        let deadline = Date().addingTimeInterval(35)
         while Date() < deadline {
             if Task.isCancelled { return }
             try? await Task.sleep(nanoseconds: 100_000_000)
-            if rangeCache.data(url: key, range: 0..<65536) != nil { return }
-            stateLock.lock()
-            let done = prefetchCompletedURLs.contains(key)
-            stateLock.unlock()
-            if done { return }
+            if rangeCache.cachedBytes(url: key, range: range) >= range.count { return }
+            if isPrefetchCompleted(key) { return }
+            let step = prefetchStep(for: key)
+            if step >= 3 { return }
+            // 在途有重叠区间 → 预取正在取这段，继续等。
+            if prefetchInflightOverlaps(key: key, range: range) { continue }
+            guard let needed = neededPrefetchStep(for: range, key: key, step: step) else { return }
+            if step > needed { return }
+            // 步未到该 range 对应的步 → 预取按顺序会取到它，继续等。
         }
+    }
+
+    /// 该 range 由预取的哪一步取（nil = 预取永远不取它，如非首关键帧的媒体区）。
+    /// 步：0=头（0..<65536），1=moov，2=首关键帧。
+    private func neededPrefetchStep(for range: Range<Int>, key: String, step: Int) -> Int? {
+        if range.upperBound <= 65536 { return 0 }
+        if let moov = moovRange(forKey: key), range == moov { return 1 }
+        if let keyRange = prefetchKeyRange(for: key) {
+            return range == keyRange ? 2 : nil
+        }
+        // moov/keyframe 范围未知时：预取还在头/moov 步，AVPlayer 按顺序先要
+        // moov 再要媒体——先按 moov 步（1）等；步 1 过后若还不是，再按首关键帧步判。
+        if step <= 1 { return 1 }
+        return 2
+    }
+
+    /// 预取算出的 moov 范围（按 key 读；内部 helper，moovRange(for:) 的 key 版）。
+    private func moovRange(forKey key: String) -> Range<Int>? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _moovRangeForURL[key]
     }
 
     /// 入口 MP4 首帧预取（每视频一次，失败静默，不阻塞起播）。
@@ -828,9 +1037,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             await self.prefetchFirstFrame(for: url)
             // MP4 修复 H2：预取跑完（成功或失败）记一笔——handle() 的预算
             // 单飞靠它判断“不用再等了”。
-            self.stateLock.lock()
-            self.prefetchCompletedURLs.insert(url.absoluteString)
-            self.stateLock.unlock()
+            self.markPrefetchCompleted(url.absoluteString)
         }
         stateLock.lock()
         prefetchTask = task
@@ -844,9 +1051,22 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// data.count == Content-Length 才算有效（头一步的全文件）；否则失败。
     /// moov/首关键帧步 acceptWholeFile 为 false——200 来的字节是文件开头，
     /// 不是要的 range，绝不能当 moov 用。
-    private func fetchRangeValidated(url: URL, range: RequestedRange, tier: ResponseSizeTier, retryOnce: Bool, acceptWholeFile: Bool) async -> (Data, HTTPURLResponse)? {
+    /// F10：无 Content-Length（分块传输）时接受整包——data() 只返回完整
+    /// body，中途断会抛错，不会静默给半包；有长度时仍须 data.count == total。
+    /// F17：循环顶查取消——取消后不再发起第二次取回（重试也是一个新请求）。
+    /// F2：timeout 由调用方定（预算 moov 按长度放大；默认 12 秒）。
+    /// F1：取回期间该 range 记在途（handle() 的同 range 请求等它）。
+    private func fetchRangeValidated(url: URL, range: RequestedRange, tier: ResponseSizeTier, retryOnce: Bool, acceptWholeFile: Bool, timeout: TimeInterval = 12) async -> (Data, HTTPURLResponse)? {
+        // F1：在途登记（offset + length 溢出时不登记、不 trap）。
+        let intRange: Range<Int>? = range.length.flatMap { length in
+            let (end, overflow) = range.offset.addingReportingOverflow(length)
+            return overflow ? nil : range.offset..<end
+        }
+        if let intRange { markPrefetchRangeInflight(key: url.absoluteString, range: intRange) }
+        defer { if let intRange { unmarkPrefetchRangeInflight(key: url.absoluteString, range: intRange) } }
         for attempt in 0...(retryOnce ? 1 : 0) {
-            guard let (data, response) = try? await fetch(url: url, range: range, tier: tier),
+            if Task.isCancelled { return nil }
+            guard let (data, response) = try? await fetch(url: url, range: range, tier: tier, timeout: timeout),
                   let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
                 if attempt == 0 && retryOnce { continue }
@@ -860,10 +1080,15 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 return nil
             }
             // 200：服务器无视 Range。
-            if acceptWholeFile,
-               let cl = http.value(forHTTPHeaderField: "Content-Length"),
-               let total = Int(cl), total > 0, data.count == total {
-                return (data, http)
+            if acceptWholeFile {
+                let contentLength = http.value(forHTTPHeaderField: "Content-Length")
+                if contentLength == nil {
+                    // F10：无长度（分块传输）——data() 只返回完整 body，接受。
+                    return (data, http)
+                }
+                if let total = contentLength.flatMap(Int.init), total > 0, data.count == total {
+                    return (data, http)
+                }
             }
             if attempt == 0 && retryOnce { continue }
             return nil
@@ -875,23 +1100,71 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// fMP4 / 非法边界）时，有界渐进发现——先取尾部 4MB，再取 8MB，找 moov
     /// box；两次都找不到就停，不阻塞起播。预算 URL 不走这条（渐进发现
     /// 会烧预算）——调用方只在 !isBudget 时调。
+    /// F18：每遍只取新增段（第二遍只取新增的前 4MB），已取的留本地拼起来，
+    /// 不重下；退出时（找到与否）把已取后缀整段存进缓存（单区间）——
+    /// 调用方的精确 moov 取回 / AVPlayer 的 moov 请求直接命中，不再下载。
     private func discoverMoovFromTail(url: URL, fileLength: Int) async -> Range<Int>? {
-        for suffixMB in [4, 8] {
-            let suffixLength = min(suffixMB * 1024 * 1024, fileLength)
-            let start = fileLength - suffixLength
-            guard start >= 0 else { continue }
-            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: start, length: suffixLength), tier: .segment, retryOnce: false, acceptWholeFile: false),
-                  http.statusCode == 206 else { continue }
-            if Task.isCancelled { return nil }
-            if let range = MP4MoovParser.moovRangeFromTailSuffix(data, suffixStart: start, fileLength: fileLength) {
-                return range
-            }
+        var suffixData: Data?
+        var suffixStart = fileLength
+        func storeSuffix() {
+            guard let data = suffixData, suffixStart < fileLength else { return }
+            rangeCache.store(url: url.absoluteString, range: suffixStart..<fileLength, data: data)
         }
+        for suffixMB in [4, 8] {
+            let wantedStart = fileLength - min(suffixMB * 1024 * 1024, fileLength)
+            guard wantedStart >= 0, wantedStart < suffixStart else { continue }
+            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: wantedStart, length: suffixStart - wantedStart), tier: .segment, retryOnce: false, acceptWholeFile: false),
+                  http.statusCode == 206, data.count == suffixStart - wantedStart else { continue }
+            if Task.isCancelled { return nil }
+            if let existing = suffixData {
+                var combined = Data()
+                combined.reserveCapacity(data.count + existing.count)
+                combined.append(data)
+                combined.append(existing)
+                suffixData = combined
+            } else {
+                suffixData = data
+            }
+            suffixStart = wantedStart
+            guard let suffix = suffixData,
+                  let range = MP4MoovParser.moovRangeFromTailSuffix(suffix, suffixStart: suffixStart, fileLength: fileLength) else { continue }
+            storeSuffix()
+            return range
+        }
+        storeSuffix()
         return nil
     }
 
+    /// F2：串行分块取 moov（非预算 URL 用）——每块 ≤1MB，从已收偏移续取；
+    /// 每块取回即存缓存，看门狗每块都能看到进展（originBytesReceived 跳一次）。
+    /// 并行不行——探针已证并行块在该源站上全截断。块内重试由 fetchRangeValidated
+    /// 的 retryOnce 负责（同一块重发一次）；任一块两次都失败即整段失败，
+    /// 预取停（AVPlayer 自己的请求会再试，缓存里已落袋的块不丢）。
+    /// 返回拼好的完整 moov 数据；失败返回 nil。
+    private func fetchMoovChunked(url: URL, range: Range<Int>) async -> Data? {
+        let chunkSize = 1024 * 1024
+        var assembled = Data()
+        assembled.reserveCapacity(range.count)
+        var offset = range.lowerBound
+        while offset < range.upperBound {
+            if Task.isCancelled { return nil }
+            let end = min(offset + chunkSize, range.upperBound)
+            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: offset, length: end - offset), tier: .segment, retryOnce: true, acceptWholeFile: false),
+                  http.statusCode == 206, data.count == end - offset else { return nil }
+            rangeCache.store(url: url.absoluteString, range: offset..<end, data: data)
+            assembled.append(data)
+            offset = end
+        }
+        return assembled
+    }
+
     private func prefetchFirstFrame(for url: URL) async {
+        let key = url.absoluteString
         let isBudget = Self.isBudgetURL(url)
+        // F1：步跟踪——defer 保证任何出口都记完成（步 3）；步 0/1/2 在各步
+        // 交界处推进，waitForPrefetchCoverage 靠它判断某 range 是否还可能取到。
+        defer { setPrefetchStep(3, for: key) }
+        setPrefetchStep(0, for: key)
         // ① 头 64KB。
         guard let (headData, headHTTP) = await fetchRangeValidated(url: url, range: RequestedRange(offset: 0, length: 65536), tier: .segment, retryOnce: !isBudget, acceptWholeFile: true),
               (200...299).contains(headHTTP.statusCode) else { return }
@@ -914,11 +1187,20 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         stateLock.lock()
         _moovRangeForURL[url.absoluteString] = moovRange
         stateLock.unlock()
+        setPrefetchStep(1, for: key)
         var moovData: Data
         if moovRange.upperBound <= headData.count {
             moovData = headData.subdata(in: moovRange)
-        } else {
-            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: moovRange.lowerBound, length: moovRange.count), tier: .segment, retryOnce: !isBudget, acceptWholeFile: false),
+        } else if let cachedMoov = rangeCache.data(url: url.absoluteString, range: moovRange) {
+            // F18：moov 已在缓存里（discoverMoovFromTail 存的后缀盖住了它）——
+            // 直接用，不再取一次。
+            moovData = MP4MoovParser.trimmedMoovBox(cachedMoov)
+        } else if isBudget {
+            // F2：预算 moov 单次取回、放大超时——分块会烧预算（每块一次请求），
+            // 只能一次取完；超时按长度放大 max(12, 12 + 长度/100KB)，data()
+            // 内部钳制到 30 秒（522KB moov ≈ 17 秒，3.7MB ≈ 30 秒封顶）。
+            let scaledTimeout = max(12, 12 + Double(moovRange.count) / 100_000)
+            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: moovRange.lowerBound, length: moovRange.count), tier: .segment, retryOnce: false, acceptWholeFile: false, timeout: scaledTimeout),
                   http.statusCode == 206 else { return }
             if Task.isCancelled { return }
             // 尾部候选 range 可能含 moov 后的尾部 box：按 moov 自身声明的
@@ -926,11 +1208,20 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             //（AVPlayer 要的 moov range 被它完整盖住）。
             moovData = MP4MoovParser.trimmedMoovBox(data)
             rangeCache.store(url: url.absoluteString, range: moovRange, data: data)
+        } else {
+            // F2：非预算 moov 串行分块取（≤1MB/块）——单次 12 秒超时取不完
+            // 3.7MB 尾部 moov（120KB/s 下要 31 秒），分块后每块都落在 12 秒内，
+            // 每块取回即存缓存、看门狗每块都能看到进展。
+            guard let data = await fetchMoovChunked(url: url, range: moovRange) else { return }
+            if Task.isCancelled { return }
+            moovData = MP4MoovParser.trimmedMoovBox(data)
         }
         // ③ 首关键帧。预算 URL 不单独取（头 + moov 已用 2 次，第 3 次留给
         // AVPlayer 的首个媒体请求）。
         guard !isBudget else { return }
         guard let keyRange = MP4MoovParser.firstKeyframeRange(in: moovData, fileLength: totalLength) else { return }
+        setPrefetchKeyRange(keyRange, for: key)
+        setPrefetchStep(2, for: key)
         guard let (keyData, keyHTTP) = await fetchRangeValidated(url: url, range: RequestedRange(offset: keyRange.lowerBound, length: keyRange.count), tier: .segment, retryOnce: true, acceptWholeFile: false),
               keyHTTP.statusCode == 206 else { return }
         if Task.isCancelled { return }
