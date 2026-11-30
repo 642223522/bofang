@@ -30,6 +30,13 @@ struct PlayerLayerView: UIViewRepresentable {
     /// 强引用无环（controller 不反指本视图；struct 里不能声明 weak）。
     let controller: CustomPlayerController? = nil
 
+    /// 显式 init：构建证实合成 memberwise init 不接受 controller: 参数
+    ///（run #111：extra argument 'controller' in call），手写 init 是定论。
+    init(player: AVPlayer, controller: CustomPlayerController? = nil) {
+        self.player = player
+        self.controller = controller
+    }
+
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView()
         view.playerLayer.player = player
