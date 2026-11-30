@@ -151,6 +151,73 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// F2：在途 fetch() 计数——看门狗的空闲规则认它（有在途取回时不判空闲死；
     /// 上限仍是 bound）。fetch() 是 loader 全部上游取回的 choke 点。
     private var _liveFetchCount = 0
+
+    // MARK: - Round 2 状态（MP4 修复第二轮：open-ended 有界化 + 预算调度）
+
+    /// D1：一条 AVAssetResourceLoadingRequest 的处理记录（设备验证用）。
+    /// 只记请求特征与回填字节数，不记 body。环形上限 128 条，超了丢最旧的。
+    /// requestID 用于 finish()/failLoading() 回填同一条记录。
+    struct LoadingRequestLogEntry: Sendable {
+        let requestID: ObjectIdentifier
+        let seq: Int
+        let at: Date
+        let url: String
+        let isOpenEnded: Bool
+        let requestedOffset: Int
+        let requestedLength: Int?
+        var respondedBytes: Int
+        var finished: Bool
+        var errorDescription: String?
+    }
+    private var _d1Log: [LoadingRequestLogEntry] = []
+    private var _d1Seq = 0
+    private static let d1LogMaxEntries = 128
+
+    /// Round 2：按签名键的分发器状态（预算 URL 用；key = signingKeyIdentity）。
+    /// - requestsIssued：该键已发出的分发器请求数（重试额度判断用）。
+    /// - cooldownUntil：限速墙 403 后该键的冷却截止（之前不发新请求）。
+    /// - tailTask：该键串行取回链的尾 Task（完成 = 该键最新一次取回完成）；
+    ///   下一个取回先等它，再等冷却、再发——同一键的取回严格串行。
+    /// - waiters：正在等该键槽位的取回数（硬上限，超了直接失败，不无限排队）。
+    private struct DispatcherKeyState {
+        var requestsIssued: Int = 0
+        var cooldownUntil: Date = .distantPast
+        var tailTask: Task<Void, Never>?
+        var waiters: Int = 0
+    }
+    private var _dispatcherState: [String: DispatcherKeyState] = [:]
+    /// 限速墙冷却时长（秒）。探针观测：分发器突发额度约 10 秒回满，保守取 10 秒。
+    private static let rateWallCooldownSeconds: TimeInterval = 10
+    /// 单签名键最多同时排队的取回数（串行 1 个 + 等待 ≤ 4 个）。超了直接失败，
+    /// 让 AVPlayer 自己重试——不让队列无限膨胀去冲限速墙。
+    private static let maxDispatcherWaitersPerKey = 4
+
+    /// Round 2：单飞取回（in-flight range map）。一个 URL+range 的上游取回
+    /// 只发一次：后到的同 range 请求等这份取回，不再另发。Task 由 loader 持有，
+    /// 不属于任何一个 loading request——取消某一个 AVPlayer 请求不取消
+    /// 共享取回（仍被别的请求需要时继续跑）。
+    private struct InflightFetch {
+        let id: UUID
+        let range: Range<Int>
+        let task: Task<Bool, Never>
+    }
+    private var _inflightFetches: [String: [InflightFetch]] = [:]
+
+    /// Round 2：实测吞吐量 EWMA（字节/秒）。只从 ≥256KB 的取回采样
+    ///（64KB 头取回含 TTFB/建连，bytes/time 会严重低估吞吐量）。
+    /// 用于自适应取回窗口的“期望传输 ≤ 8 秒”约束。nil = 尚无样本。
+    private var _ewmaBytesPerSecond: Double?
+    private var _ewmaSampleCount = 0
+
+    /// Round 2：按 URL 记的媒体码率（字节/秒）= 文件总长 / moov 时长。
+    /// moov 取回后算一次、缓存起来；moov 还没取到时为 nil（窗口只按吞吐量定）。
+    private var _mediaBitrateForURL: [String: Double] = [:]
+
+    /// Round 2：最近一次“超时且 0 字节”的取回时间。看门狗用它判定：
+    /// 12 秒超时、一个字节都没到的取回是停滞进展，不是“在途取回”——
+    /// 不能靠它无限压住 15 秒空闲规则（否则一连串 12 秒零字节超时会
+    /// 让 hasLiveFetch 永远为真、线路永远判不死）。
+    private var _lastZeroByteTimeoutAt: Date?
     /// F16：loader 已死（cancelAllPending 置位）：死后 handle()/fetch() 不再发
     /// 上游请求——旧 item 在重铸完成前还挂着，AVPlayer 重试循环会一直调
     /// handle()，不拦就会在重铸窗口里继续烧预算。loader 是每线新建的，
@@ -195,12 +262,65 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 节流值/分页（如 limit=50）与非数值 limit 不算预算：误伤的 URL 会
     /// 失去重定向、重试与 DoH。VJAV 的 ahcdn 签名是 limit=3，在范围内。
     /// F7 的 requestsIssued ≥ limit 判烧也用它。
+    /// Round 2：limit=N 两种位置都认——① query（`?limit=3`，原有）；
+    /// ② path 里以 `key=` 开头的段内的 `limit=` 字段（ahcdn 式签名：
+    /// `key=<随机>,end=...,limit=3`，无 query）。
     static func budgetLimit(for url: URL) -> Int? {
-        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return budgetLimitFromPath(for: url)
+        }
         for item in items where item.name == "limit" {
             if let raw = item.value, let n = Int(raw), n > 0, n <= 16 { return n }
         }
-        return nil
+        return budgetLimitFromPath(for: url)
+    }
+
+    /// Round 2：从 path 里以 `key=` 开头的段内解析 limit=。
+    /// 只在该段内按逗号切字段，精确匹配 `limit=` 字段（不是子串——
+    /// `unlimit=`、`limitx=` 都不认）；字段值先做 percent-decode 再
+    /// 读数（key 值里可能含 %2C 等编码字符，原始 path 按逗号切是安全的，
+    /// 因为 %2C 不是字面逗号）。同一段里出现多个 limit= 字段时：值相同
+    /// 算一次，值冲突或任一值非法（非数字、≤0、>16）都按“解析失败”返 nil
+    ///（不信任这条签名的限额，走非预算路）。
+    static func budgetLimitFromPath(for url: URL) -> Int? {
+        let rawPath = url.percentEncodedPath
+        // 按 "/" 切段，找以 "key=" 开头的段（签名段）。"key=" 是 ASCII 字面，
+        // 不会被 percent-encode，所以在原始 path 上匹配是安全的。
+        guard let keySegment = rawPath.split(separator: "/").first(where: { $0.hasPrefix("key=") }) else { return nil }
+        var found: Int?
+        for field in keySegment.split(separator: ",") {
+            guard field.hasPrefix("limit=") else { continue }
+            let rawValue = field.dropFirst("limit=".count)
+            let decoded = String(rawValue).removingPercentEncoding ?? String(rawValue)
+            guard let n = Int(decoded), n > 0, n <= 16 else { return nil }
+            if let existing = found, existing != n { return nil } // 冲突的重复字段
+            found = n
+        }
+        return found
+    }
+
+    /// Round 2：预算 URL 的稳定签名键身份（分发器账本的 key）。
+    /// 取 path 里以 `key=` 开头的段内第一个字段 `key=<值>` 的值（原始
+    /// percent-encoded 形式——同一签名的 URL 每次编码一致，身份稳定）。
+    /// 分发器每次 302 到的新 edge URL 换了 key 值，但 loader 只请求
+    /// 分发器 URL（302 由传输层跟随），所以按请求 URL 取的 key 身份在
+    /// 同一签名的生命周期内稳定；重铸（H5）换新签名即换新身份。
+    /// 非预算 URL（无 key= 段）返回 nil。
+    static func signingKeyIdentity(for url: URL) -> String? {
+        let rawPath = url.percentEncodedPath
+        guard let keySegment = rawPath.split(separator: "/").first(where: { $0.hasPrefix("key=") }) else { return nil }
+        guard let firstField = keySegment.split(separator: ",", maxSplits: 1).first,
+              firstField.hasPrefix("key=") else { return nil }
+        let value = firstField.dropFirst("key=".count)
+        return value.isEmpty ? nil : String(value)
+    }
+
+    /// Round 2：临时限速墙 403 的响应体判定（精确匹配 23 字节）。
+    /// 分发器的突发限速 403 体就是 "Key used too many times"；edge URL 自身
+    /// 的 limit 耗尽 403 体是 153 字节、内容不同——两者要分开，前者是临时
+    /// 墙（冷却后可重试，绝不重铸），后者是永久密钥失效。
+    static func isRateWallBody(_ data: Data) -> Bool {
+        data == Data("Key used too many times".utf8)
     }
 
     /// MP4 修复 H3：预算 URL——签名里带 limit= 参数的媒体 URL（如 VJAV 的
@@ -349,10 +469,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         stateLock.lock()
         let pending = Array(tasks.values)
         let prefetch = prefetchTask
+        let inflight = _inflightFetches.values.flatMap { $0.map { $0.task } }
         _dead = true
         stateLock.unlock()
         for task in pending { task.cancel() }
         prefetch?.cancel()
+        // Round 2：单飞取回任务也停（loader 已死，共享取回不再被任何请求需要）。
+        for task in inflight { task.cancel() }
     }
 
     /// MP4 修复 H3：记一次预算取回（只在拿到响应时记；传输层抛错不记——
@@ -360,17 +483,64 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// F7：consecutive403 的语义是“连续两次 403”——任何非 403 的 HTTP
     /// 响应（404/401/3xx/5xx/2xx）都清零；nil（没收到 HTTP 响应，如传输
     /// 层失败）不算一次 HTTP 结果，不清。
-    private func recordBudgetFetch(url: URL, statusCode: Int?) {
+    /// Round 2：临时限速墙 403（isRateWall403）不计入 consecutive403——
+    /// 它只是分发器突发限速（约 10 秒回满），不是密钥烧毁；两个限速墙 403
+    /// 绝不能触发 isBurned/H5 重铸。同时把该次请求记进按签名键的
+    /// dispatcher 账本（重试额度判断用）。
+    private func recordBudgetFetch(url: URL, statusCode: Int?, isRateWall403: Bool = false) {
+        let keyIdentity = Self.signingKeyIdentity(for: url)
         stateLock.lock()
         defer { stateLock.unlock() }
         var entry = _budgetLedger[url.absoluteString] ?? (requestsIssued: 0, consecutive403: 0)
         entry.requestsIssued += 1
         if statusCode == 403 {
-            entry.consecutive403 += 1
+            if !isRateWall403 { entry.consecutive403 += 1 }
+            // 限速墙 403：consecutive403 不动（不触发 isBurned/H5）。
         } else if statusCode != nil {
             entry.consecutive403 = 0
         }
         _budgetLedger[url.absoluteString] = entry
+        if let keyIdentity {
+            var d = _dispatcherState[keyIdentity] ?? DispatcherKeyState()
+            d.requestsIssued += 1
+            _dispatcherState[keyIdentity] = d
+        }
+    }
+
+    /// Round 2：某签名键已发出的分发器请求数（“预算内重试是否还有额度”判断用）。
+    private func dispatcherRequestsIssued(for url: URL) -> Int {
+        guard let key = Self.signingKeyIdentity(for: url) else { return 0 }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _dispatcherState[key]?.requestsIssued ?? 0
+    }
+
+    /// Round 2：记一笔限速墙 403——该签名键冷却 10 秒（探针观测到的
+    /// 分发器突发额度回满间隔；保守取 10 秒）。冷却期间该键的新分发器
+    /// 请求在调度器里等（不发），到期自动放行。
+    private func noteRateWallCooldown(for url: URL) {
+        guard let key = Self.signingKeyIdentity(for: url) else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var d = _dispatcherState[key] ?? DispatcherKeyState()
+        d.cooldownUntil = Date().addingTimeInterval(Self.rateWallCooldownSeconds)
+        _dispatcherState[key] = d
+    }
+
+    /// Round 2：最近一次“超时且 0 字节”的取回时间（看门狗读）。
+    var lastZeroByteTimeoutAt: Date? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastZeroByteTimeoutAt
+    }
+
+    /// Round 2：记一笔“超时且 0 字节”的取回（调用方已确认本次取回
+    /// 一个字节都没收到、且错误是超时）。看门狗据此判定它不是“在途取回”，
+    /// 不能无限压住 15 秒空闲规则。
+    private func noteZeroByteTimeout() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _lastZeroByteTimeoutAt = Date()
     }
 
     /// MP4 修复 H3：记一次成功的 2xx 取回（起源进展信号）。
@@ -576,10 +746,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         let pending = Array(tasks.values)
         let proxy = segmentProxy
         let prefetch = prefetchTask
+        let inflight = _inflightFetches.values.flatMap { $0.map { $0.task } }
         stateLock.unlock()
         for task in pending { task.cancel() }
         // item 14：首帧预取任务随 loader 一起停。
         prefetch?.cancel()
+        // Round 2：单飞取回任务随 loader 一起停。
+        for task in inflight { task.cancel() }
         // item 7③：loader 拥有的分片代理服务器随 loader 一起停。
         proxy?.stop()
     }
@@ -613,12 +786,16 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     private func handle(loadingRequest: AVAssetResourceLoadingRequest, originalURL: URL) async {
         if Task.isCancelled { return }
+        // Round 2 / D1：先算 range、记一条 D1（handle() 入口调；死 loader
+        // 的请求也记——它也被回答了）。
+        let range = requestedRange(from: loadingRequest.dataRequest)
+        d1Begin(loadingRequest: loadingRequest, originalURL: originalURL, range: range)
         // F16：loader 已死（看门狗判死后 cancelAllPending 置位）——旧 item
         // 在重铸完成前还挂着，AVPlayer 重试循环会一直调 handle()，直接以
         // cancelled 收尾，不再发上游请求。放 clearFailure 之前：死 loader
         // 不再读写失败证据。
         if isDead {
-            loadingRequest.finishLoading(with: URLError(.cancelled))
+            failLoading(loadingRequest, error: URLError(.cancelled))
             return
         }
         // R9-1（ChatGPT P2-1 的缓存命中一半）：新的 loadingRequest 就是
@@ -647,7 +824,6 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             finish(loadingRequest, data: cached, contentType: "public.data", byteRangeAccessSupported: false, totalLength: cached.count)
             return
         }
-        let range = requestedRange(from: loadingRequest.dataRequest)
         // item 14：记入口 URL（只记第一次 handle 的 URL）——只有入口本身是
         // MP4 单文件时才预取（分片/密钥进来不预取；分片正常不走 delegate，
         // 来了也是兜底）。
@@ -683,6 +859,44 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             finish(loadingRequest, data: cached.data, contentType: contentType(for: originalURL), byteRangeAccessSupported: true, totalLength: cached.totalLength)
             return
         }
+        // Round 2：open-ended（range nil 或 length nil）入口媒体——绝不发
+        // 整文件 GET。播单/密钥的 range nil 仍走下面的 fetch()（播单整取、
+        // 密钥很小）；入口媒体的 open-ended 必须拦。
+        // 注意：不能用 `range?.length == nil` 判——range 是 RequestedRange?，
+        // length 是 Int?，`range?.length` 是 Int??，offset>0 的 open-ended
+        //（range 非 nil、length nil）时它是 .some(nil)，`== nil` 为假，
+        // 会漏网。直接用 dataRequest 的 requestsAllDataToEndOfResource。
+        if !isKey, !isPlaylistURL, isEntryMedia,
+           loadingRequest.dataRequest?.requestsAllDataToEndOfResource == true {
+            await handleOpenEnded(loadingRequest: loadingRequest, originalURL: originalURL)
+            return
+        }
+        // Round 2：入口媒体的有界 Range——走单飞 + 自适应窗口（流式取回），
+        // 不再经缓冲式 fetch()。取回后从缓存回填；取回失败按失败处理
+        //（AVPlayer 会重试；限速墙 403 在流式取回里冷却+可控恢复）。
+        if !isKey, !isPlaylistURL, isEntryMedia, let range, let length = range.length {
+            let (end, overflow) = range.offset.addingReportingOverflow(length)
+            guard !overflow else {
+                failLoading(loadingRequest, error: NSError(domain: "HLSResourceLoader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Range 溢出"]))
+                return
+            }
+            let requested = range.offset..<end
+            guard await ensureRangeCached(url: originalURL, requested: requested),
+                  let total = rangeCache.totalLength(for: originalURL.absoluteString),
+                  let data = rangeCache.data(url: originalURL.absoluteString, range: requested) else {
+                // 取回失败：记一条失败（分层 .segmentFetch），让 AVPlayer 重试。
+                // 注意：限速墙 403 的冷却与恢复已在流式取回里处理；这里的
+                // 失败是“本次没取到”，不直接触发重铸（isBurned 只看连续
+                // 非限速墙 403）。
+                appendRequestBook(url: originalURL, statusCode: nil)
+                recordFailure(stage: .segmentFetch, statusCode: nil, url: originalURL)
+                failLoading(loadingRequest, error: NSError(domain: "HLSResourceLoader", code: -1, userInfo: [NSLocalizedDescriptionKey: "媒体取回失败"]))
+                return
+            }
+            clearFailure(for: originalURL)
+            finish(loadingRequest, data: data, contentType: contentType(for: originalURL), byteRangeAccessSupported: true, totalLength: total)
+            return
+        }
         do {
             // item 7④铁律：播单只拉一次——重建时复用缓存的原始文本（同一
             // originalURL），不重拉（一次性 token 拉两次就废）。缓存命中时
@@ -706,7 +920,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             }
             guard let http = response as? HTTPURLResponse else {
                 recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil, url: originalURL)
-                loadingRequest.finishLoading(with: Self.httpError(status: -1))
+                failLoading(loadingRequest, error: Self.httpError(status: -1))
                 return
             }
             if Task.isCancelled { return }
@@ -724,7 +938,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 }
                 recordFailure(stage: .keyFetch, statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
                 _ = await onKeyAuthFailed?()
-                loadingRequest.finishLoading(with: Self.keyAuthError(status: http.statusCode))
+                failLoading(loadingRequest, error: Self.keyAuthError(status: http.statusCode))
                 return
             }
             guard (200...299).contains(http.statusCode) else {
@@ -734,7 +948,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // 探 host 用它）。但 map 的 key 是被问地址（R10-1：查
                 // 找与清理都按被问地址，见 recordFailure）。
                 recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
-                loadingRequest.finishLoading(with: Self.httpError(status: http.statusCode))
+                failLoading(loadingRequest, error: Self.httpError(status: http.statusCode))
                 return
             }
             // 预检：第一次拉 playlist 的结果本身就是预检（直接用、不丢弃）。
@@ -773,7 +987,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             if isPlaylistURL {
                 // P2-3.1：同上，快照 url 记重定向落点；key 用被问地址。
                 recordFailure(stage: .playlistFetch, statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
-                loadingRequest.finishLoading(with: Self.httpError(status: http.statusCode, detail: "播单拉取失败：响应不是 M3U8"))
+                failLoading(loadingRequest, error: Self.httpError(status: http.statusCode, detail: "播单拉取失败：响应不是 M3U8"))
                 return
             }
             // 密钥/单文件：按 Range 切片回填。
@@ -803,7 +1017,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             // 传输层就失败了（无响应）：记一条状态 nil 的实际账本，终局时分层记 .segmentFetch/.keyFetch。
             appendRequestBook(url: originalURL, statusCode: nil)
             recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil, url: originalURL)
-            loadingRequest.finishLoading(with: error)
+            failLoading(loadingRequest, error: error)
         }
     }
 
@@ -826,7 +1040,39 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         return RequestedRange(offset: offset, length: length)
     }
 
+    /// Round 2：缓冲式取回入口。预算 URL 先过按签名键的调度器（串行 +
+    /// 限速墙冷却），同一键的取回严格串行；非预算 URL 直接取回。
+    /// 超时抛错时记一笔零字节超时（data() 是缓冲式，抛超时即 0 字节），
+    /// 供看门狗的空闲规则参考。
     private func fetch(url: URL, range: RequestedRange?, tier: ResponseSizeTier = .playlist, timeout: TimeInterval = 12) async throws -> (Data, URLResponse) {
+        // F16：死 loader 不发请求（见 cancelAllPending）。
+        if isDead { throw URLError(.cancelled) }
+        do {
+            if Self.isBudgetURL(url), let key = Self.signingKeyIdentity(for: url) {
+                return try await runSerializedForKey(key) { [weak self] in
+                    guard let self else { throw URLError(.cancelled) }
+                    return try await self.fetchUnscheduled(url: url, range: range, tier: tier, timeout: timeout)
+                }
+            }
+            return try await fetchUnscheduled(url: url, range: range, tier: tier, timeout: timeout)
+        } catch {
+            noteZeroByteTimeoutIfNeeded(error: error)
+            throw error
+        }
+    }
+
+    /// Round 2：超时错误的零字节判定。data() 是缓冲式（全量或抛错），
+    /// 抛超时即 0 字节——记一笔，供看门狗的空闲规则参考。
+    /// （流式取回的零字节判定在 fetchRangeStreamed 里按实收字节记。）
+    private func noteZeroByteTimeoutIfNeeded(error: Error) {
+        guard (error as? URLError)?.code == .timedOut else { return }
+        noteZeroByteTimeout()
+    }
+
+    /// 原 fetch() 本体（不经过调度器；调度器入口在 fetch()）。只做一次
+    /// 真实取回；预算 URL 由 fetch() 保证同一时间只跑一个本函数。
+    /// 吞吐量采样只记实际传输时间（不含调度器排队等待），在 data() 返回后记。
+    private func fetchUnscheduled(url: URL, range: RequestedRange?, tier: ResponseSizeTier = .playlist, timeout: TimeInterval = 12) async throws -> (Data, URLResponse) {
         // F16：死 loader 不发请求（见 cancelAllPending）。
         if isDead { throw URLError(.cancelled) }
         // F2：在途计数——看门狗的空闲规则认它（有在途取回时不判空闲死）。
@@ -874,6 +1120,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         // F2：timeout 由调用方定（预算 moov 按长度放大，见 prefetchFirstFrame；
         // 默认 12 秒）。data() 内部钳制到 30 秒。
         let isBudget = Self.isBudgetURL(url)
+        let transferStarted = Date()
         let result = try await DiagnosticHTTPClient.shared.data(
             for: request,
             source: "hlsloader",
@@ -884,11 +1131,18 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             followRedirects: !isBudget,
             singleShot: isBudget
         )
+        // Round 2：吞吐量采样（只记实际传输时间，不含调度器排队）。
+        noteThroughput(bytes: result.0.count, elapsed: Date().timeIntervalSince(transferStarted))
         // 记实际账本：每一次代发请求都记（成功/非 2xx 都记；抛错的由 handle 的 catch 记 nil）。
         appendRequestBook(url: url, statusCode: (result.1 as? HTTPURLResponse)?.statusCode)
         // MP4 修复 H3：预算账本 + 起源进展信号（只记拿到响应的那次；
         // 抛错的由 handle 的 catch 记，不进账本）。
-        recordBudgetFetch(url: url, statusCode: (result.1 as? HTTPURLResponse)?.statusCode)
+        // Round 2：403 先按响应体分类——临时限速墙 403 记冷却、不计
+        // consecutive403、不触发重铸；永久密钥 403 才进连续 403 计数。
+        let httpStatus = (result.1 as? HTTPURLResponse)?.statusCode
+        let isRateWall = httpStatus == 403 && Self.isRateWallBody(result.0)
+        recordBudgetFetch(url: url, statusCode: httpStatus, isRateWall403: isRateWall)
+        if isRateWall { noteRateWallCooldown(for: url) }
         if let http = result.1 as? HTTPURLResponse, (200...299).contains(http.statusCode) {
             noteOriginBytes(result.0.count)
         }
@@ -1056,6 +1310,11 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// F17：循环顶查取消——取消后不再发起第二次取回（重试也是一个新请求）。
     /// F2：timeout 由调用方定（预算 moov 按长度放大；默认 12 秒）。
     /// F1：取回期间该 range 记在途（handle() 的同 range 请求等它）。
+    /// Round 2：预算 URL 的重试只给“传输层抛错（无响应）”——403/200
+    /// 都是源站的明确回答，重试只会烧预算；且重试前要看该签名键的额度
+    ///（已发 < 3 次才允许多发一次：头+moov+首媒体本来 3 次，一次重试
+    /// 顶到 4 次，相对观测到的约 5 次突发还留 1 次余量；两次重试会顶到
+    /// 5 次、撞墙）。非预算 URL 保持原有“失败就重试一次”。
     private func fetchRangeValidated(url: URL, range: RequestedRange, tier: ResponseSizeTier, retryOnce: Bool, acceptWholeFile: Bool, timeout: TimeInterval = 12) async -> (Data, HTTPURLResponse)? {
         // F1：在途登记（offset + length 溢出时不登记、不 trap）。
         let intRange: Range<Int>? = range.length.flatMap { length in
@@ -1064,19 +1323,28 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         }
         if let intRange { markPrefetchRangeInflight(key: url.absoluteString, range: intRange) }
         defer { if let intRange { unmarkPrefetchRangeInflight(key: url.absoluteString, range: intRange) } }
+        let isBudget = Self.isBudgetURL(url)
         for attempt in 0...(retryOnce ? 1 : 0) {
             if Task.isCancelled { return nil }
-            guard let (data, response) = try? await fetch(url: url, range: range, tier: tier, timeout: timeout),
+            // Round 2：先分“抛错（无响应）”与“有响应”——预算重试只给前者。
+            let fetchResult: (Data, URLResponse)?
+            do {
+                fetchResult = try await fetch(url: url, range: range, tier: tier, timeout: timeout)
+            } catch {
+                if attempt == 0 && retryOnce && (!isBudget || dispatcherRequestsIssued(for: url) < 3) { continue }
+                return nil
+            }
+            guard let (data, response) = fetchResult,
                   let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
-                if attempt == 0 && retryOnce { continue }
+                if attempt == 0 && retryOnce && !isBudget { continue }
                 return nil
             }
             if Task.isCancelled { return nil }
             if http.statusCode == 206 {
                 if let length = range.length, data.count == length { return (data, http) }
                 if range.length == nil { return (data, http) } // 开放式 Range：能收多少是多少
-                if attempt == 0 && retryOnce { continue }
+                if attempt == 0 && retryOnce && !isBudget { continue }
                 return nil
             }
             // 200：服务器无视 Range。
@@ -1090,7 +1358,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                     return (data, http)
                 }
             }
-            if attempt == 0 && retryOnce { continue }
+            if attempt == 0 && retryOnce && !isBudget { continue }
             return nil
         }
         return nil
@@ -1166,7 +1434,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         defer { setPrefetchStep(3, for: key) }
         setPrefetchStep(0, for: key)
         // ① 头 64KB。
-        guard let (headData, headHTTP) = await fetchRangeValidated(url: url, range: RequestedRange(offset: 0, length: 65536), tier: .segment, retryOnce: !isBudget, acceptWholeFile: true),
+        guard let (headData, headHTTP) = await fetchRangeValidated(url: url, range: RequestedRange(offset: 0, length: 65536), tier: .segment, retryOnce: true, acceptWholeFile: true),
               (200...299).contains(headHTTP.statusCode) else { return }
         if Task.isCancelled { return }
         rangeCache.learnTotalLength(url: url.absoluteString, response: headHTTP)
@@ -1174,6 +1442,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         // （tier .segment 64MB 上限：超大文件走不到这里，静默失败。）
         rangeCache.store(url: url.absoluteString, range: 0..<headData.count, data: headData)
         if headHTTP.statusCode == 200 { return }
+        // Round 2：钉住 head 64KB（元数据区间，条目生命周期内永不驱逐）。
+        // 200 全文件不钉（那是整文件，不是元数据；大文件钉住会撑爆缓存）。
+        rangeCache.pin(url: url.absoluteString, range: 0..<headData.count)
         // ② moov：头里能定位就精确取；定位不出时（mdat size==0 / 多 mdat /
         // fMP4）非预算 URL 走有界渐进发现（尾部 4MB→8MB）；预算 URL 不走
         //（渐进发现会烧预算）——直接停，AVPlayer 自己的请求会再取。
@@ -1200,7 +1471,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             // 只能一次取完；超时按长度放大 max(12, 12 + 长度/100KB)，data()
             // 内部钳制到 30 秒（522KB moov ≈ 17 秒，3.7MB ≈ 30 秒封顶）。
             let scaledTimeout = max(12, 12 + Double(moovRange.count) / 100_000)
-            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: moovRange.lowerBound, length: moovRange.count), tier: .segment, retryOnce: false, acceptWholeFile: false, timeout: scaledTimeout),
+            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: moovRange.lowerBound, length: moovRange.count), tier: .segment, retryOnce: true, acceptWholeFile: false, timeout: scaledTimeout),
                   http.statusCode == 206 else { return }
             if Task.isCancelled { return }
             // 尾部候选 range 可能含 moov 后的尾部 box：按 moov 自身声明的
@@ -1216,6 +1487,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             if Task.isCancelled { return }
             moovData = MP4MoovParser.trimmedMoovBox(data)
         }
+        // Round 2：钉住 moov（元数据区间，条目生命周期内永不驱逐）。
+        // 覆盖四种来源：head 内含、尾部后缀、预算单次、非预算分块——
+        // 无论哪条路取回，moov 区间都在缓存里，钉住它。
+        rangeCache.pin(url: url.absoluteString, range: moovRange)
         // ③ 首关键帧。预算 URL 不单独取（头 + moov 已用 2 次，第 3 次留给
         // AVPlayer 的首个媒体请求）。
         guard !isBudget else { return }
@@ -1226,6 +1501,593 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
               keyHTTP.statusCode == 206 else { return }
         if Task.isCancelled { return }
         rangeCache.store(url: url.absoluteString, range: keyRange, data: keyData)
+    }
+
+    // MARK: - Round 2：open-ended 有界化 + 流式取回 + 单飞 + 调度器
+
+    /// Round 2：流式取回 / 调度器的错误。
+    /// - rateWall：临时限速墙 403（体 "Key used too many times"）——
+    ///   冷却后可重试，绝不重铸。
+    /// - schedulerOverloaded：单签名键排队已满——直接失败，让 AVPlayer 重试。
+    /// - invalidRangeResponse：源站没有对 Range 请求返回合法 206（200、
+    ///   Content-Range 错位/缺失、总长不符、短读）——按 range 失败处理，
+    ///   绝不把 200 当成所要窗口缓存。
+    /// - capExceeded：响应交付的字节超过了请求的窗口/上限——流中即断，不等下完。
+    private enum Round2FetchError: Error, Sendable {
+        case rateWall
+        case schedulerOverloaded
+        case invalidRangeResponse
+        case capExceeded
+    }
+
+    // MARK: D1 日志
+
+    /// D1：记一条 loading request 的开始（handle() 入口调）。
+    /// isOpenEnded 按 dataRequest.requestsAllDataToEndOfResource 记
+    ///（offset 0 的 range nil 与 offset > 0 的 length nil 都是 open-ended）。
+    private func d1Begin(loadingRequest: AVAssetResourceLoadingRequest, originalURL: URL, range: RequestedRange?) {
+        let isOpenEnded = loadingRequest.dataRequest?.requestsAllDataToEndOfResource ?? false
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _d1Seq += 1
+        let entry = LoadingRequestLogEntry(
+            requestID: ObjectIdentifier(loadingRequest),
+            seq: _d1Seq,
+            at: Date(),
+            url: originalURL.absoluteString,
+            isOpenEnded: isOpenEnded,
+            requestedOffset: range?.offset ?? Int(loadingRequest.dataRequest?.requestedOffset ?? 0),
+            requestedLength: range.flatMap { $0.length },
+            respondedBytes: 0,
+            finished: false,
+            errorDescription: nil
+        )
+        _d1Log.append(entry)
+        if _d1Log.count > Self.d1LogMaxEntries {
+            _d1Log.removeFirst(_d1Log.count - Self.d1LogMaxEntries)
+        }
+    }
+
+    /// D1：记一次 respond(with:) 的字节数与完成（finish() 里调）。
+    private func d1Responded(loadingRequest: AVAssetResourceLoadingRequest, bytes: Int) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let idx = _d1Log.lastIndex(where: { $0.requestID == ObjectIdentifier(loadingRequest) }) else { return }
+        _d1Log[idx].respondedBytes += bytes
+        _d1Log[idx].finished = true
+    }
+
+    /// D1：记一次失败完成（failLoading() 里调）。
+    private func d1Failed(loadingRequest: AVAssetResourceLoadingRequest, error: Error) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let idx = _d1Log.lastIndex(where: { $0.requestID == ObjectIdentifier(loadingRequest) }) else { return }
+        _d1Log[idx].finished = true
+        _d1Log[idx].errorDescription = (error as NSError).localizedDescription
+    }
+
+    /// D1：取快照（给诊断界面/看门狗读；只读，不阻塞播放）。
+    /// 用法：真机上看 open-ended 请求后 AVPlayer 是否又发了有界请求——
+    /// 若前缀回填后只有一条 open-ended 记录、没有后续有界请求，就是
+    /// P0 争议点（前缀回填被当 EOF），下一轮走原生直通。
+    func loadingRequestLogSnapshot() -> [LoadingRequestLogEntry] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _d1Log
+    }
+
+    /// Round 2：失败完成一个 loading request（D1 记一笔 + finishLoading）。
+    private func failLoading(_ loadingRequest: AVAssetResourceLoadingRequest, error: Error) {
+        d1Failed(loadingRequest: loadingRequest, error: error)
+        loadingRequest.finishLoading(with: error)
+    }
+
+    // MARK: 调度器（按签名键串行 + 限速墙冷却）
+
+    /// Round 2：某签名键的限速墙冷却截止（nil = 无冷却/已过期）。
+    private func dispatcherCooldownUntil(forKey key: String) -> Date? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let until = _dispatcherState[key]?.cooldownUntil, until > Date() else { return nil }
+        return until
+    }
+
+    /// Round 2：释放一个调度器等待名额（取回 Task 退出时调；同步 helper，
+    /// 供 async 上下文调用——不直接在 Task 闭包里碰 stateLock）。
+    private func releaseDispatcherWaiter(forKey key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if var s = _dispatcherState[key] { s.waiters = max(0, s.waiters - 1); _dispatcherState[key] = s }
+    }
+
+    /// Round 2：按签名键串行执行一次取回（分发器调度器）。
+    /// 同一键的取回严格串行：先等该键上一次取回完成，再等该键的限速墙冷却
+    ///（若有），再执行 work。不同键互不阻塞；非预算 URL 不走这里。
+    /// 排队数有硬上限（maxDispatcherWaitersPerKey）：超了直接抛
+    /// schedulerOverloaded，让 AVPlayer 自己重试，不无限排队冲墙。
+    /// work 在 loader 的 Task 里跑（[weak self] 捕获；loader 已释放时不发请求）。
+    /// 注意：取消某一个 AVPlayer 请求不会取消这里的取回——取回 Task 是
+    /// loader 自己的（单飞共享），调用方取消只影响它自己对结果的等待。
+    private func runSerializedForKey<T>(_ key: String, work: @escaping @Sendable () async throws -> T) async throws -> T {
+        // 入队：读上一次的尾、装新的尾（同一把锁里完成，保证链顺序）。
+        let prior: Task<Void, Never>?
+        let myTask: Task<T, Error>
+        stateLock.lock()
+        var state = _dispatcherState[key] ?? DispatcherKeyState()
+        if state.waiters >= Self.maxDispatcherWaitersPerKey {
+            stateLock.unlock()
+            throw Round2FetchError.schedulerOverloaded
+        }
+        state.waiters += 1
+        prior = state.tailTask
+        myTask = Task { [weak self] in
+            guard let self else { throw URLError(.cancelled) }
+            defer {
+                // 出队：释放一个等待名额（无论成败/取消；defer 在闭包顶，
+                // 任何出口都走——冷却等待中取消、死 loader 提前抛都算）。
+                self.releaseDispatcherWaiter(forKey: key)
+            }
+            // 等该键上一次取回完成（忽略它的成败）。
+            await prior?.value
+            // 等该键的限速墙冷却（若有）。在串行段里等——冷却期间
+            // 后面的取回也排队，不会一到期就一拥而上。
+            while let until = self.dispatcherCooldownUntil(forKey: key) {
+                let remaining = until.timeIntervalSinceNow
+                guard remaining > 0 else { break }
+                if Task.isCancelled { throw CancellationError() }
+                try await Task.sleep(nanoseconds: UInt64(min(remaining, 0.25) * 1_000_000_000))
+            }
+            if self.isDead { throw URLError(.cancelled) }
+            return try await work()
+        }
+        let tail = Task<Void, Never> { _ = await myTask.result }
+        state.tailTask = tail
+        _dispatcherState[key] = state
+        stateLock.unlock()
+        return try await myTask.value
+    }
+
+    // MARK: 吞吐量与码率
+
+    /// Round 2：吞吐量 EWMA 采样。只采 ≥256KB 的取回（小取回含 TTFB/建连，
+    /// bytes/time 会严重低估吞吐量）。EWMA 系数 0.3（新样本权重）。
+    private func noteThroughput(bytes: Int, elapsed: TimeInterval) {
+        guard bytes >= 256 * 1024, elapsed > 0 else { return }
+        let sample = Double(bytes) / elapsed
+        guard sample.isFinite, sample > 0 else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let current = _ewmaBytesPerSecond {
+            _ewmaBytesPerSecond = current * 0.7 + sample * 0.3
+        } else {
+            _ewmaBytesPerSecond = sample
+        }
+        _ewmaSampleCount += 1
+    }
+
+    /// Round 2：实测吞吐量 EWMA（字节/秒），nil = 尚无样本。
+    private func ewmaThroughput() -> Double? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _ewmaBytesPerSecond
+    }
+
+    /// Round 2：媒体码率（字节/秒）= 文件总长 / moov 时长。moov 取回后
+    /// 算一次、缓存起来。moov 还没取到、或总长未知、或时长读不出时返回 nil
+    ///（窗口只按吞吐量定）。
+    private func mediaBitrate(for url: URL) -> Double? {
+        let key = url.absoluteString
+        stateLock.lock()
+        if let cached = _mediaBitrateForURL[key] {
+            stateLock.unlock()
+            return cached
+        }
+        stateLock.unlock()
+        guard let moovRange = moovRange(for: url),
+              let total = rangeCache.totalLength(for: key),
+              total > 0,
+              let moovData = rangeCache.data(url: key, range: moovRange),
+              let duration = MP4MoovParser.durationSeconds(in: MP4MoovParser.trimmedMoovBox(moovData)),
+              duration > 0 else { return nil }
+        let bitrate = Double(total) / duration
+        guard bitrate.isFinite, bitrate > 0 else { return nil }
+        stateLock.lock()
+        _mediaBitrateForURL[key] = bitrate
+        stateLock.unlock()
+        return bitrate
+    }
+
+    /// Round 2：自适应取回窗口（锚定在 requested.lowerBound）。
+    /// 窗口大小同时满足两条：
+    /// - 媒体码率：约 13.5 秒视频（码率 × 13.5s；码率未知时默认 2MB）；
+    /// - 实测吞吐量：期望传输 ≤ 8 秒（吞吐量 × 8s；无样本时不限）。
+    /// 夹在 [1MB, 4MB]，但吞吐量要求更小时可下探到 256KB（传输时间优先
+    /// 于 1MB 下限——慢链路上 1MB 要 >8 秒会超时）。窗口至少盖住
+    /// requested 本身，且单次上游取回硬上限 8MB；已知总长时不伸出文件尾。
+    private func fetchAheadWindow(for url: URL, requested: Range<Int>) -> Range<Int> {
+        var targetBytes: Double
+        if let bitrate = mediaBitrate(for: url) {
+            targetBytes = bitrate * 13.5
+        } else {
+            targetBytes = 2 * 1024 * 1024
+        }
+        if let throughput = ewmaThroughput(), throughput > 0 {
+            targetBytes = min(targetBytes, throughput * 8)
+        }
+        var windowBytes = Int(targetBytes)
+        if windowBytes < 1024 * 1024 {
+            // 吞吐量要求窗口 < 1MB（慢链路）：下探到 256KB，传输时间优先。
+            windowBytes = max(256 * 1024, windowBytes)
+        } else {
+            windowBytes = min(windowBytes, 4 * 1024 * 1024)
+        }
+        windowBytes = max(windowBytes, requested.count)
+        windowBytes = min(windowBytes, 8 * 1024 * 1024)
+        var end = requested.lowerBound + windowBytes
+        if let total = rangeCache.totalLength(for: url.absoluteString) {
+            end = min(end, total)
+        }
+        end = max(end, requested.upperBound)
+        return requested.lowerBound..<end
+    }
+
+    // MARK: 单飞取回
+
+    /// Round 2：保证 requested 被缓存（单飞 + 自适应窗口）。
+    /// - 已缓存 → true；- 被在途取回覆盖 → 等它，成功则 true；
+    /// - 否则自己当取回者（算自适应窗口、注册单飞、取回、存缓存）。
+    /// 返回 true = requested 现在完整在缓存里。false = 本次没取到
+    ///（调用方按失败处理，AVPlayer 会重试；共享取回失败时等待者不
+    /// 立即自己再取——避免一群等待者同时变取回者冲墙）。
+    private func ensureMediaWindowCached(url: URL, requested: Range<Int>) async -> Bool {
+        let key = url.absoluteString
+        if rangeCache.data(url: key, range: requested) != nil { return true }
+        let window = fetchAheadWindow(for: url, requested: requested)
+        let id = UUID()
+        var existingTask: Task<Bool, Never>?
+        var myTask: Task<Bool, Never>?
+        stateLock.lock()
+        if let covering = _inflightFetches[key]?.first(where: {
+            $0.range.lowerBound <= requested.lowerBound && requested.upperBound <= $0.range.upperBound
+        }) {
+            existingTask = covering.task
+        } else {
+            let task = Task<Bool, Never> { [weak self] in
+                guard let self else { return false }
+                defer { self.unregisterInflight(url: key, id: id) }
+                return await self.fetchWindowIntoCache(url: url, window: window)
+            }
+            _inflightFetches[key, default: []].append(InflightFetch(id: id, range: window, task: task))
+            myTask = task
+        }
+        stateLock.unlock()
+        if let existingTask {
+            _ = await existingTask.value
+            return rangeCache.data(url: key, range: requested) != nil
+        }
+        guard let myTask else { return false }
+        _ = await myTask.value
+        return rangeCache.data(url: key, range: requested) != nil
+    }
+
+    /// Round 2：保证 requested 全在缓存里（>8MB 时分多个 ≤8MB 窗口串行取）。
+    /// 返回 true = requested 现在完整在缓存里。
+    private func ensureRangeCached(url: URL, requested: Range<Int>) async -> Bool {
+        if rangeCache.data(url: url.absoluteString, range: requested) != nil { return true }
+        var cursor = requested.lowerBound
+        while cursor < requested.upperBound {
+            if Task.isCancelled { return false }
+            let chunkEnd = min(cursor + 8 * 1024 * 1024, requested.upperBound)
+            guard await ensureMediaWindowCached(url: url, requested: cursor..<chunkEnd) else { return false }
+            cursor = chunkEnd
+        }
+        return rangeCache.data(url: url.absoluteString, range: requested) != nil
+    }
+
+    /// Round 2：单飞取回的注销（取回 Task 完成时自己调）。
+    private func unregisterInflight(url: String, id: UUID) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard var list = _inflightFetches[url] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            _inflightFetches.removeValue(forKey: url)
+        } else {
+            _inflightFetches[url] = list
+        }
+    }
+
+    /// Round 2：取一个窗口进缓存（流式、有界、206 校验）。返回该窗口
+    /// 是否现在完整在缓存里。流式取回在 fetchRangeStreamed 里按块存缓存。
+    private func fetchWindowIntoCache(url: URL, window: Range<Int>) async -> Bool {
+        do {
+            _ = try await fetchRangeStreamed(url: url, range: window, byteCap: window.count, timeout: 12)
+        } catch {
+            return false
+        }
+        return rangeCache.data(url: url.absoluteString, range: window) != nil
+    }
+
+    // MARK: 流式有界取回
+
+    /// Round 2：流式有界 Range 取回（媒体窗的唯一上游入口）。
+    /// 限速墙 403：冷却后可控恢复，最多 2 次（共 3 次尝试）；每次重试都
+    /// 重新过调度器（调度器会等冷却到期再发）。永久 403 与其它失败不重试
+    ///（AVPlayer 自己会重试 loading request）。
+    private func fetchRangeStreamed(url: URL, range: Range<Int>, byteCap: Int, timeout: TimeInterval = 12) async throws -> (Data, HTTPURLResponse) {
+        if isDead { throw URLError(.cancelled) }
+        var recoveryAttempts = 0
+        while true {
+            do {
+                return try await fetchRangeStreamedOnce(url: url, range: range, byteCap: byteCap, timeout: timeout)
+            } catch let error as Round2FetchError {
+                guard error == .rateWall, recoveryAttempts < 2 else { throw error }
+                recoveryAttempts += 1
+                if Task.isCancelled { throw CancellationError() }
+                continue
+            }
+        }
+    }
+
+    /// 一次流式取回尝试（过调度器）。限速墙 403 抛 Round2FetchError.rateWall。
+    private func fetchRangeStreamedOnce(url: URL, range: Range<Int>, byteCap: Int, timeout: TimeInterval) async throws -> (Data, HTTPURLResponse) {
+        if Self.isBudgetURL(url), let key = Self.signingKeyIdentity(for: url) {
+            return try await runSerializedForKey(key) { [weak self] in
+                guard let self else { throw URLError(.cancelled) }
+                return try await self.fetchRangeStreamedAttempt(url: url, range: range, byteCap: byteCap, timeout: timeout)
+            }
+        }
+        return try await fetchRangeStreamedAttempt(url: url, range: range, byteCap: byteCap, timeout: timeout)
+    }
+
+    /// 一次流式取回（不重试、不调度）。建 Range 请求，走
+    /// DiagnosticHTTPClient.stream()，按块收进缓存。
+    /// 限制说明：stream() 的 URLSession 分支是缓冲式（收齐后才以单块流
+    /// 返回），超时时无部分字节可留；DoH 分支才是真流式。部分保留只在
+    /// DoH 分支生效——这是传输层的固有限制，本函数按“流式”写，分支行为
+    /// 由传输层决定（见实现笔记）。
+    private func fetchRangeStreamedAttempt(url: URL, range: Range<Int>, byteCap: Int, timeout: TimeInterval) async throws -> (Data, HTTPURLResponse) {
+        if isDead { throw URLError(.cancelled) }
+        // F2：在途计数（看门狗认它）。
+        stateLock.lock()
+        _liveFetchCount += 1
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            _liveFetchCount -= 1
+            stateLock.unlock()
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        request.timeoutInterval = 12
+        setOriginURLIfNeeded(url)
+        let sameOrigin = isSameOriginAsEntry(url)
+        let sentHeaders: [String: String] = sameOrigin
+            ? allHeaders
+            : allHeaders.filter { !NetConstants.isSensitiveHeader($0.key) }
+        for (key, value) in sentHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        let transferStarted = Date()
+        let http: HTTPURLResponse
+        let stream: AsyncThrowingStream<Data, Error>
+        do {
+            (http, stream) = try await DiagnosticHTTPClient.shared.stream(
+                for: request,
+                source: "hlsloader-stream",
+                preservedHeaders: sentHeaders,
+                timeout: timeout,
+                tier: .segment,
+                cookieScope: cookieScope
+            )
+        } catch {
+            if (error as? URLError)?.code == .timedOut {
+                // 响应头都没拿到就超时：0 字节。
+                noteZeroByteTimeout()
+            }
+            throw error
+        }
+        // 记实际账本（拿到响应即记）。
+        appendRequestBook(url: url, statusCode: http.statusCode)
+        // 非 206：先分类 403（限速墙/永久），其余按 range 失败。
+        // 注意：200 的 body 可能是整文件——绝不收 body，直接失败。
+        if http.statusCode != 206 {
+            if http.statusCode == 403 {
+                // 403 体很小（23/153 字节），读一小段分类后即断。
+                let body = await consumeErrorBodyPrefix(stream, maxBytes: 1024)
+                let isRateWall = Self.isRateWallBody(body)
+                recordBudgetFetch(url: url, statusCode: 403, isRateWall403: isRateWall)
+                if isRateWall {
+                    noteRateWallCooldown(for: url)
+                    throw Round2FetchError.rateWall
+                }
+                throw Self.httpError(status: 403)
+            }
+            recordBudgetFetch(url: url, statusCode: http.statusCode)
+            if http.statusCode == 200 {
+                throw Round2FetchError.invalidRangeResponse
+            }
+            throw Self.httpError(status: http.statusCode)
+        }
+        // 206：校验 Content-Range。
+        guard let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+              let parsed = Self.parseContentRange(contentRange) else {
+            recordBudgetFetch(url: url, statusCode: 206)
+            throw Round2FetchError.invalidRangeResponse
+        }
+        // start 必须等于请求起点。
+        guard parsed.start == range.lowerBound else {
+            recordBudgetFetch(url: url, statusCode: 206)
+            throw Round2FetchError.invalidRangeResponse
+        }
+        // end：正常等于请求终点 - 1；窗口伸出文件尾时源站回短 206
+        //（end < 请求终点 - 1），此时以 Content-Range 的 end 为准、并学到总长。
+        let effectiveEnd: Int
+        if parsed.end == range.upperBound - 1 {
+            effectiveEnd = range.upperBound
+        } else if parsed.end < range.upperBound - 1 {
+            effectiveEnd = parsed.end + 1
+            rangeCache.setTotalLength(effectiveEnd, for: url.absoluteString)
+        } else {
+            recordBudgetFetch(url: url, statusCode: 206)
+            throw Round2FetchError.invalidRangeResponse
+        }
+        // total 已知时必须与已知总长一致（* 表示未知，不校验）。
+        if let total = parsed.total,
+           let known = rangeCache.totalLength(for: url.absoluteString),
+           total != known {
+            recordBudgetFetch(url: url, statusCode: 206)
+            throw Round2FetchError.invalidRangeResponse
+        }
+        if let total = parsed.total {
+            rangeCache.setTotalLength(total, for: url.absoluteString)
+        }
+        // 206 是正常取回（记一次请求；2xx 不碰 consecutive403——
+        // recordBudgetFetch 里 statusCode != 403 时清零，符合 F7）。
+        recordBudgetFetch(url: url, statusCode: 206)
+        // 流式收 body：按块进缓存（≥256KB 存一次），上限在流里强制。
+        let expectedBytes = effectiveEnd - range.lowerBound
+        var buffer = Data()
+        buffer.reserveCapacity(min(expectedBytes, byteCap))
+        var storedUpTo = 0 // 已存进缓存的 buffer 前缀长度
+        do {
+            for try await chunk in stream {
+                if Task.isCancelled { throw CancellationError() }
+                buffer.append(chunk)
+                if buffer.count > byteCap {
+                    // 上限在流里强制：截到上限后立即断（for 循环退出即
+                    // 取消连接），不等下完；已收字节仍留缓存（部分保留）。
+                    buffer = Data(buffer.prefix(byteCap))
+                    storeStreamedPrefix(url: url, range: range, buffer: buffer, storedUpTo: &storedUpTo)
+                    throw Round2FetchError.capExceeded
+                }
+                if buffer.count - storedUpTo >= 256 * 1024 {
+                    storeStreamedPrefix(url: url, range: range, buffer: buffer, storedUpTo: &storedUpTo)
+                }
+                noteOriginBytes(chunk.count)
+            }
+        } catch {
+            // 流中失败（超时/取消/断连）：已收字节仍留缓存（部分保留）。
+            storeStreamedPrefix(url: url, range: range, buffer: buffer, storedUpTo: &storedUpTo)
+            noteThroughput(bytes: buffer.count, elapsed: Date().timeIntervalSince(transferStarted))
+            if (error as? URLError)?.code == .timedOut, buffer.isEmpty {
+                noteZeroByteTimeout()
+            }
+            throw error
+        }
+        // 流正常结束：存尾巴，校验长度。
+        storeStreamedPrefix(url: url, range: range, buffer: buffer, storedUpTo: &storedUpTo)
+        noteThroughput(bytes: buffer.count, elapsed: Date().timeIntervalSince(transferStarted))
+        guard buffer.count == expectedBytes else {
+            throw Round2FetchError.invalidRangeResponse
+        }
+        return (buffer, http)
+    }
+
+    /// 读错误体的一小段前缀（分类用），读完即停（断连接）。403 体很小，
+    /// 一两 chunk 就够；超大错误体只读前缀，不下完。
+    private func consumeErrorBodyPrefix(_ stream: AsyncThrowingStream<Data, Error>, maxBytes: Int) async -> Data {
+        var body = Data()
+        do {
+            for try await chunk in stream {
+                body.append(chunk)
+                if body.count >= maxBytes { break }
+            }
+        } catch {
+            // 读错误体失败不影响分类（body 为空即非限速墙）。
+        }
+        return body
+    }
+
+    /// 把流式取回已收的 buffer 前缀存进区间缓存（单区间，store 时与之前
+    /// 的前缀合并）。storedUpTo 是已存长度，调用后更新为 buffer.count。
+    /// Round 2 修正（核查发现）：只存新增的后缀（storedUpTo..<buffer.count），
+    /// 不存整段 buffer——store() 的 totalBytes 按 data.count 累加，若每次
+    /// 都存整段重叠前缀，totalBytes 会把重叠部分重复计（2MB 窗口按 256KB
+    /// 分块存会把 totalBytes 吹到 9MB），提前触发 32MB 驱逐、把媒体窗
+    /// 逐出、逼 loader 重取（烧 VJAV 突发额度）。存后缀时 range 与 data
+    /// 各是新增的一段，totalBytes 一字节只计一次。
+    private func storeStreamedPrefix(url: URL, range: Range<Int>, buffer: Data, storedUpTo: inout Int) {
+        guard buffer.count > storedUpTo else { return }
+        let newData = buffer.subdata(in: storedUpTo..<buffer.count)
+        rangeCache.store(url: url.absoluteString, range: (range.lowerBound + storedUpTo)..<(range.lowerBound + buffer.count), data: newData)
+        storedUpTo = buffer.count
+    }
+
+    /// 解析 Content-Range："bytes start-end/total" 或 "bytes start-end/*"。
+    /// 返回 (start, end, total?)，total 为 nil 表示 "*"（未知）。
+    private static func parseContentRange(_ value: String) -> (start: Int, end: Int, total: Int?)? {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let rest = trimmed.dropFirst("bytes ".count)
+        let parts = rest.split(separator: "/")
+        guard parts.count == 2 else { return nil }
+        let bounds = parts[0].split(separator: "-")
+        guard bounds.count == 2,
+              let start = Int(bounds[0]),
+              let end = Int(bounds[1]),
+              start >= 0, end >= start else { return nil }
+        let total: Int?
+        if parts[1] == "*" {
+            total = nil
+        } else {
+            guard let t = Int(parts[1]), t > 0 else { return nil }
+            total = t
+        }
+        return (start, end, total)
+    }
+
+    // MARK: open-ended 有界处理
+
+    /// Round 2：open-ended（range nil 或 length nil）请求的有界处理（入口 MP4 用）。
+    /// 绝不发整文件 GET。
+    /// - offset == 0：从缓存的连续前缀回答（≥64KB），并填 contentLength =
+    ///   文件总长、isByteRangeAccessSupported = true。缓存为空时先取一个
+    ///   有界头片（0..<65536），再从它回答。
+    /// - offset > 0：取一个有界窗口（单飞 + 自适应大小），从 offset 读连续
+    ///   前缀回答，并报总长。
+    /// 填 contentLength + isByteRangeAccessSupported 是标准 resource-loader
+    /// 做法（告诉 AVPlayer 这是可分段取回的资源）；AVPlayer 是否随后发
+    /// 有界请求由 D1 日志在真机上验证（见 ChatGPT P0 争议）。
+    private func handleOpenEnded(loadingRequest: AVAssetResourceLoadingRequest, originalURL: URL) async {
+        let key = originalURL.absoluteString
+        let offset = Int(loadingRequest.dataRequest?.requestedOffset ?? 0)
+        if offset == 0 {
+            // 先等预取的头（预取在途时不重复取头）。
+            await waitForPrefetchCoverage(for: originalURL, range: 0..<65536)
+            var prefix = rangeCache.contiguousPrefix(url: key, from: 0)
+            if (prefix?.count ?? 0) < 65536 {
+                // 缓存里没有 ≥64KB 的前缀（预取还没取到或失败了）：自己取
+                // 一个有界头片（单飞，免得与预取重复）。
+                let fetched = await ensureMediaWindowCached(url: originalURL, requested: 0..<65536)
+                if fetched {
+                    prefix = rangeCache.contiguousPrefix(url: key, from: 0)
+                }
+            }
+            guard let prefix, prefix.count >= 65536,
+                  let total = rangeCache.totalLength(for: key) else {
+                failLoading(loadingRequest, error: NSError(domain: "HLSResourceLoader", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法取得文件头（open-ended 请求无缓存前缀）"]))
+                return
+            }
+            // 只回填前缀（可能比总长短）。AVPlayer 随后应发有界请求取后续；
+            // 若它把短回填当 EOF，就是 P0 争议点，D1 日志会证明。
+            finish(loadingRequest, data: prefix, contentType: contentType(for: originalURL), byteRangeAccessSupported: true, totalLength: total)
+            return
+        }
+        // offset > 0 的 open-ended：取一个有界窗口（单飞 + 自适应大小）。
+        // 请求一个 1 字节的“种子” range，ensureMediaWindowCached 会把它
+        // 扩展成自适应窗口取回；取回后从 offset 读连续前缀回答。
+        let seed = offset..<(offset + 1)
+        let fetched = await ensureMediaWindowCached(url: originalURL, requested: seed)
+        guard fetched,
+              let data = rangeCache.contiguousPrefix(url: key, from: offset),
+              let totalLength = rangeCache.totalLength(for: key) else {
+            failLoading(loadingRequest, error: NSError(domain: "HLSResourceLoader", code: -1, userInfo: [NSLocalizedDescriptionKey: "open-ended 请求取回失败"]))
+            return
+        }
+        finish(loadingRequest, data: data, contentType: contentType(for: originalURL), byteRangeAccessSupported: true, totalLength: totalLength)
     }
 
     // MARK: - 播单改写
@@ -1540,6 +2402,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             info.isByteRangeAccessSupported = byteRangeAccessSupported
         }
         loadingRequest.dataRequest?.respond(with: data)
+        // Round 2 / D1：记回填字节与完成。
+        d1Responded(loadingRequest: loadingRequest, bytes: data.count)
         loadingRequest.finishLoading()
     }
 

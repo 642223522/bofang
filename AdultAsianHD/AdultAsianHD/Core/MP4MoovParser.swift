@@ -79,6 +79,37 @@ enum MP4MoovParser {
         return data.subdata(in: 0..<Int(size))
     }
 
+    /// Round 2：从完整 moov 字节读 mvhd 的 timescale/duration，算视频时长（秒）。
+    /// 用于自适应取回窗口的媒体码率估计（码率 = 文件总长 / 时长）。mvhd 缺失、
+    /// 版本不是 0/1、timescale 为 0 或 duration 为 0 时返回 nil（调用方按
+    /// “码率未知”处理，只用吞吐量定窗口）。
+    static func durationSeconds(in moov: Data) -> Double? {
+        guard let mvhd = childBoxes(of: moov, range: 0..<moov.count, type: "mvhd").first,
+              mvhd.count >= 4 else { return nil }
+        let version = moov[mvhd.lowerBound]
+        let timescale: UInt64
+        let duration: UInt64
+        if version == 0 {
+            // v0: version/flags(4) + creation(4) + modification(4) + timescale(4) + duration(4)
+            guard mvhd.count >= 20,
+                  let ts = u32(moov, at: mvhd.lowerBound + 12),
+                  let dur = u32(moov, at: mvhd.lowerBound + 16) else { return nil }
+            timescale = UInt64(ts)
+            duration = UInt64(dur)
+        } else if version == 1 {
+            // v1: version/flags(4) + creation(8) + modification(8) + timescale(4) + duration(8)
+            guard mvhd.count >= 32,
+                  let ts = u32(moov, at: mvhd.lowerBound + 20),
+                  let dur = u64(moov, at: mvhd.lowerBound + 24) else { return nil }
+            timescale = UInt64(ts)
+            duration = dur
+        } else {
+            return nil
+        }
+        guard timescale > 0, duration > 0 else { return nil }
+        return Double(duration) / Double(timescale)
+    }
+
     /// 尾部后缀里的 moov box 定位（MP4 修复 H1 回退：head walk 推不出
     /// range 时用——mdat size==0 / 多 mdat / fMP4 / 非法边界）。
     /// suffix: 文件尾一段字节；suffixStart: 它在文件里的起始偏移；
