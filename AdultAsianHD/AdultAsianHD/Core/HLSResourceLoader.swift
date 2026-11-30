@@ -283,7 +283,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 算一次，值冲突或任一值非法（非数字、≤0、>16）都按“解析失败”返 nil
     ///（不信任这条签名的限额，走非预算路）。
     static func budgetLimitFromPath(for url: URL) -> Int? {
-        let rawPath = url.percentEncodedPath
+        // percentEncodedPath 是 URLComponents 的成员，URL 上没有——
+        // 用 URLComponents 读（构建 #115 的编译错即源于此）。
+        guard let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return nil }
         // 按 "/" 切段，找以 "key=" 开头的段（签名段）。"key=" 是 ASCII 字面，
         // 不会被 percent-encode，所以在原始 path 上匹配是安全的。
         guard let keySegment = rawPath.split(separator: "/").first(where: { $0.hasPrefix("key=") }) else { return nil }
@@ -307,7 +309,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 同一签名的生命周期内稳定；重铸（H5）换新签名即换新身份。
     /// 非预算 URL（无 key= 段）返回 nil。
     static func signingKeyIdentity(for url: URL) -> String? {
-        let rawPath = url.percentEncodedPath
+        // 同上：percentEncodedPath 在 URLComponents 上，不在 URL 上。
+        guard let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return nil }
         guard let keySegment = rawPath.split(separator: "/").first(where: { $0.hasPrefix("key=") }) else { return nil }
         guard let firstField = keySegment.split(separator: ",", maxSplits: 1).first,
               firstField.hasPrefix("key=") else { return nil }
