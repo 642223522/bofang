@@ -133,6 +133,19 @@ final class HostClassifier: @unchecked Sendable {
         }
     }
 
+    // MARK: - Cloudflare 学习模式（定稿 v3）
+
+    /// 该 host 的 CF 学习模式（CFLearnedModeStore 的查询口，集中在这里，
+    /// 协调器和播放层都问 HostClassifier，不直接碰 store）。
+    /// DNS 分类（clean/poisoned）与 CF 模式是两个轴：DNS 管解析，
+    /// CF 模式管“挑战后原生复用通不通”，互不覆盖、不互相写。
+    /// `firstPathSegment` 是请求 URL 的首段路径：browserRequired 按
+    /// host + 首段记（列表页好、播放页被挑战是常事，一个坏端点不能把
+    /// 整站 24 小时都锁进浏览器通道）；nativeOK/degraded 按 host 记。
+    func cfMode(for host: String, firstPathSegment: String? = nil) -> CFLearnedMode {
+        CFLearnedModeStore.shared.mode(for: host, firstPathSegment: firstPathSegment)
+    }
+
     /// 无缓存分类：系统解析 + 污染判断，2 秒超时按 unknown（F9：一次性门，
     /// 超时调用方直接返回，不等 detached 的 getaddrinfo；它跑完后把真实
     /// 结论写进缓存，下次命中）。

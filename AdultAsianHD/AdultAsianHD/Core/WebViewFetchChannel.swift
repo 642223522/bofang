@@ -83,13 +83,14 @@ struct WebFetchResult {
 // MARK: - 对外入口
 
 /// WebView 取页通道管理器（@MainActor：所有 WebView 操作都在主线程）。
-/// 每 host 一个 HostChannel，最多留 4 个（LRU 淘汰，淘汰时 teardown）。
+/// 每 host 一个 HostChannel，同时最多留 2 个（LRU 淘汰，淘汰时 teardown；
+/// v3：WebView 上下文一次性的、同时最多 1–2 个活着，不搞每 host 持久 WebView）。
 @MainActor
 final class WebViewFetchChannel {
     static let shared = WebViewFetchChannel()
 
-    /// 同时活着的 host 通道上限（每个通道一个 WKWebView，吃内存，压到 4）。
-    private static let maxChannels = 4
+    /// 同时活着的 host 通道上限（每个通道一个 WKWebView，吃内存，压到 2）。
+    private static let maxChannels = 2
 
     private var channels: [String: HostChannel] = [:]
     /// LRU 顺序：越靠后越新。
@@ -120,6 +121,20 @@ final class WebViewFetchChannel {
         )
     }
 
+    /// 通关导航（CFSessionCoordinator 调）：该 host 的通道导航到 warmupURL
+    /// 真实页面，等挑战解开（cf_clearance 落仓 + 标题不再是挑战页）。
+    /// 约 interactiveAfter 秒未通就亮出交互式 WebView 让用户点 Turnstile
+    /// （用户 2026-11-30 定了：就按 v3 这套，12 秒没通亮全屏可交互 WebView，
+    /// 用户自己点一下过 Turnstile——这就是 Turnstile 的解法，别砍）；
+    /// 总上限 timeout。返回是否通关。只在前台调（调用方保证）。
+    func clearChallenge(warmupURL: URL, timeout: TimeInterval = 60, interactiveAfter: TimeInterval = 12) async -> Bool {
+        guard let host = warmupURL.host?.lowercased(), !host.isEmpty,
+              warmupURL.scheme == "https" || warmupURL.scheme == "http" else {
+            return false
+        }
+        return await channel(for: host).clearChallenge(warmupURL: warmupURL, timeout: timeout, interactiveAfter: interactiveAfter)
+    }
+
     private func channel(for host: String) -> HostChannel {
         if let existing = channels[host] {
             channelOrder.removeAll { $0 == host }
@@ -130,9 +145,13 @@ final class WebViewFetchChannel {
         channels[host] = channel
         channelOrder.append(host)
         while channelOrder.count > Self.maxChannels {
-            let oldest = channelOrder.removeFirst()
-            channels[oldest]?.teardown()
-            channels.removeValue(forKey: oldest)
+            // 只驱逐 idle 通道：正在通关的通道不能拆（拆了通关就断了，
+            // 还会把协调器的单飞任务挂在已拆的通道上）。没有 idle 的可驱逐时，
+            // 宁可暂时多留一个通道，也不杀正在通关的（下次 channel(for:) 再驱逐）。
+            guard let victim = channelOrder.first(where: { $0 != host && channels[$0]?.isClearing == false }) else { break }
+            channelOrder.removeAll { $0 == victim }
+            channels[victim]?.teardown()
+            channels.removeValue(forKey: victim)
         }
         return channel
     }
@@ -195,6 +214,14 @@ private final class HostChannel {
     private var lastResponseURL: String?
     /// 最近一次主框响应是不是挑战（delegate 记；取页前/后判定用）。
     private var lastResponseWasChallenge = false
+    /// 交互式验证的 overlay（通关导航约 12 秒未通时亮出，让用户点 Turnstile；
+    /// nil = 没在交互验证）。WebView 亮出时全屏放进它，收起时恢复 1×1。
+    private var challengeOverlay: UIView?
+    /// 用户在交互式验证里点了“关闭”（本次通关算失败，轮询直接返回 false）。
+    private var challengeDismissed = false
+    /// 正在通关导航（clearChallenge 进行中）：LRU 驱逐跳过这种通道，
+    /// 别把进行中的通关拆了（见 WebViewFetchChannel.channel(for:)）。
+    private(set) var isClearing = false
 
     init(host: String) {
         self.host = host
@@ -392,6 +419,147 @@ private final class HostChannel {
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
             if Task.isCancelled { return }
+        }
+    }
+
+    /// 通关导航（CFSessionCoordinator 调，v3）：导航到 warmupURL 真实页面，
+    /// 轮询 clearance + 非挑战标题。约 interactiveAfter 秒未通就亮出交互式
+    /// WebView（overlay + 关闭按钮）让用户点 Turnstile；用户点关闭、
+    /// 任务取消或总上限 timeout 到 → 返回 false。通关返回 true。
+    /// 暖机/通关失败不抛错（返回 false，让协调器按失败处理，不在这里循环）。
+    /// 超时账从进函数就开始算（导航可能吃掉 30 秒，轮询不能再拿满 60 秒——
+    /// 否则 60 秒上限实际是 90 秒）；导航只拿剩余时间。
+    /// 成功判定是语言无关的：仓里有有效 cf_clearance，且挑战 DOM 标记消失
+    /// （#challenge-form / _cf_chl_opt / _cf_chl_ctx）；只认英文标题会漏
+    /// 本地化挑战页（zh-Hant 等），只认“有未过期 cookie”会把 stale cookie
+    /// 当通关。`Attention Required` 是封禁页标题，不是挑战——见到了直接
+    /// 判失败，别烧满 60 秒。
+    /// 注意：没要求“cf_clearance 值必须变了”——值没变也可能是真通关
+    /// （原生 UA 和 WebView UA 不同时，旧 cookie 对 WebView 仍有效，
+    /// 页能正常打开；硬要求值变会把这种真通关判成失败）。
+    func clearChallenge(warmupURL: URL, timeout: TimeInterval, interactiveAfter: TimeInterval) async -> Bool {
+        if isClosed { return false }
+        isClearing = true
+        defer { isClearing = false }
+        challengeDismissed = false
+        // 超时账从这里开始算（导航 + 轮询共用一个绝对 deadline）。
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeout)
+        let interactiveDeadline = start.addingTimeInterval(interactiveAfter)
+        // 导航（失败也不直接 return——挑战页导航本身可能算“完成”，
+        // 且页面可能已在加载；继续轮询，超时再判失败）。导航只拿剩余时间。
+        let navTimeout = max(0, min(deadline.timeIntervalSinceNow, 30))
+        _ = try? await navigate(to: warmupURL, timeout: navTimeout)
+        var overlayShown = false
+        var cleared = false
+        defer {
+            if overlayShown { hideChallengeOverlay() }
+        }
+        while Date() < deadline {
+            // 通道被 LRU 淘汰（teardown）→ 轮询立刻停，别对着已拆的
+            // WebView 继续 poll 到 deadline。
+            if Task.isCancelled || challengeDismissed || isClosed { return false }
+            if await isBlockPage() { return false }
+            let hasClearance = await CloudflareWarmup.shared.hasValidClearance(for: host, in: webView)
+            if hasClearance, !(await hasChallengeMarkers()) {
+                CloudflareWarmup.noteClearanceObserved(for: host)
+                cleared = true
+                break
+            }
+            if !overlayShown, Date() >= interactiveDeadline {
+                // 只有真正装上了 overlay 才置 true（keyWindow 为 nil 时
+                // 没装上，下轮继续试，别一次失败就永远不再弹）。
+                overlayShown = showChallengeOverlay()
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return cleared
+    }
+
+    /// 是不是封禁页（Cloudflare block 页标题 "Attention Required"）：
+    /// 封禁不是挑战，通关解不开，直接判失败。
+    private func isBlockPage() async -> Bool {
+        let title: String = (try? await evaluateJS("document.title") as? String) ?? ""
+        return title.contains("Attention Required")
+    }
+
+    /// 页上还有没有挑战标记（语言无关）：挑战表单、挑战 JS 对象、
+    /// 或英文挑战标题。任一在 = 还在挑战页。
+    private func hasChallengeMarkers() async -> Bool {
+        let script = """
+        (function(){var t=document.title||'';if(t.indexOf('Just a moment')!==-1)return true;if(document.querySelector('#challenge-form'))return true;if(typeof window._cf_chl_opt!=='undefined')return true;if(typeof window._cf_chl_ctx!=='undefined')return true;return false;})()
+        """
+        return (try? await evaluateJS(script) as? Bool) ?? false
+    }
+
+    /// 亮出交互式验证：全屏 overlay（WebView 全屏放进它）+ 提示条 + 关闭按钮。
+    /// 提示条不拦截手势（UILabel 默认不接收触摸）；关闭按钮点后本次通关算失败。
+    /// 返回是否真的装上了 overlay（keyWindow 为 nil 时装不上，返回 false，
+    /// 调用方下轮继续试——别一次失败就永远不再弹）。
+    @discardableResult
+    private func showChallengeOverlay() -> Bool {
+        guard challengeOverlay == nil, let window = Self.keyWindow() else { return false }
+        let overlay = UIView(frame: window.bounds)
+        overlay.backgroundColor = .systemBackground
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // WebView 全屏放进 overlay（原来 1×1，收起时恢复 1×1）。
+        webView.removeFromSuperview()
+        webView.frame = overlay.bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        overlay.addSubview(webView)
+        // 提示条（WebViewPlayer 同款文案）。
+        let hint = UILabel(frame: CGRect(x: 0, y: window.safeAreaInsets.top + 8, width: overlay.bounds.width, height: 28))
+        hint.text = "正在验证，如出现勾选框请点击完成"
+        hint.textAlignment = .center
+        hint.font = .systemFont(ofSize: 13)
+        hint.textColor = .secondaryLabel
+        hint.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
+        overlay.addSubview(hint)
+        // 关闭按钮（右上）。
+        let closeButton = UIButton(type: .system)
+        closeButton.setTitle("关闭", for: .normal)
+        closeButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        closeButton.backgroundColor = .secondarySystemBackground
+        closeButton.layer.cornerRadius = 8
+        let buttonWidth: CGFloat = 64, buttonHeight: CGFloat = 32
+        closeButton.frame = CGRect(
+            x: overlay.bounds.width - buttonWidth - 12,
+            y: window.safeAreaInsets.top + 44,
+            width: buttonWidth, height: buttonHeight
+        )
+        closeButton.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
+        closeButton.addAction(UIAction { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.challengeDismissed = true
+                self?.hideChallengeOverlay()
+            }
+        }, for: .touchUpInside)
+        overlay.addSubview(closeButton)
+        window.addSubview(overlay)
+        challengeOverlay = overlay
+        return true
+    }
+
+    /// 收起交互式验证：overlay 摘掉，WebView 恢复 1×1 挂窗口（不脱离窗口，
+    /// 挑战状态不断）。
+    private func hideChallengeOverlay() {
+        guard let overlay = challengeOverlay else { return }
+        challengeOverlay = nil
+        overlay.removeFromSuperview()
+        webView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        webView.autoresizingMask = []
+        attachToWindow()
+    }
+
+    /// WebView 重挂：交互式验证进行中时挂回 overlay 里，否则 1×1 挂窗口。
+    /// 内容进程被杀重建 WebView 时调（handleProcessTerminated）。
+    private func reattachWebView() {
+        if let overlay = challengeOverlay {
+            webView.frame = overlay.bounds
+            webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            overlay.insertSubview(webView, at: 0)
+        } else {
+            attachToWindow()
         }
     }
 
@@ -861,7 +1029,7 @@ private final class HostChannel {
         webView.navigationDelegate = nil
         webView.removeFromSuperview()
         webView = makeWebView()
-        attachToWindow()
+        reattachWebView()
         // 导航状态清零（新 WebView 没有上一次的响应）。
         lastResponseStatus = nil
         lastResponseHeaders = [:]
@@ -896,6 +1064,11 @@ private final class HostChannel {
         navWaiters.removeAll()
         nWaiters.forEach { $0.cont.resume(returning: true) }
         webView.navigationDelegate = nil
+        // 交互式验证进行中被淘汰：overlay 一起摘掉，别留全屏空壳。
+        if let overlay = challengeOverlay {
+            challengeOverlay = nil
+            overlay.removeFromSuperview()
+        }
         webView.removeFromSuperview()
         webView.stopLoading()
         inFlight.values.forEach { $0.task.cancel() }

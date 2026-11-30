@@ -1151,7 +1151,19 @@ final class PlayerViewModel: ObservableObject {
     private func routeLine(_ line: PlayLine) -> Bool {
         // 新线接手：之前暂缓的失败原因作废（那条旧线已不在播）。
         deferredFailureReason = nil
-        let engine = self.engine(for: line)
+        var engine = self.engine(for: line)
+        // P 通道（CF 墙 v3）：这个 host 学到的模式是 browser_required / degraded——
+        // 原生已知过不去，别再走原生解流/拦截器烧时间；整段直接进页内 WebView 播
+        //（嵌页直进；直链 .m3u8/.mp4 也由 WKWebView 原生播，终局回退）。
+        // 只在路由时查一次模式（同步读 UserDefaults）；模式按 host + 首段路径学，
+        // 嵌页 host 与媒体 host 不同时各自按自己的模式走。
+        // 覆盖只限 .nativeIntercepted 和嵌页线：.native/.hlsjs/.dash/.softDecoder
+        // 不盖——WKWebView 播不了 mkv/flv，直链原生也可能通（播单走 B 通道取）；
+        // 直链线原生失败了再由 markFailed 的 P 通道兜底回 WebView。
+        let pLane = CFSessionCoordinator.shared.shouldPreferWebViewPlayback(urlString: line.url)
+        if pLane, engine == .nativeIntercepted || PlaybackEngine.isEmbedURL(line.url, playerHint: line.playerHint) {
+            engine = .webView
+        }
         // 首选引擎即记为已试：回退只去没试过的引擎，不 ping-pong
         //（hlsjs → 拦截器是一步，拦截器失败不再回 hls.js——hls.js 首选时已试过）。
         markFallbackTried(url: line.url, engine: engine)
@@ -1168,7 +1180,7 @@ final class PlayerViewModel: ObservableObject {
             return setCurrent(line, engine: engine)
         case .webView:
             currentEngine = engine
-            playEmbedLine(line)
+            playEmbedLine(line, skipExtraction: pLane)
             return true
         case .hlsjs, .dash, .softDecoder:
             embedTask?.cancel()
@@ -1212,7 +1224,10 @@ final class PlayerViewModel: ObservableObject {
     /// 嵌入页播放：墙后家族（playmogo/dood 系）直接进页内 WebViewPlayer，不解流；
     /// 其余嵌页先混合解流（15 秒），解出直链→AVPlayer；解不出→页内 WebView 播放器。
     /// 解流期间状态 .loading，DetailView 显示“正在解析嵌入播放…”。
-    private func playEmbedLine(_ line: PlayLine) {
+    /// - Parameter skipExtraction: P 通道（CF 墙 v3）时为 true：这个 host 的原生
+    ///   已知不通，解流只会烧 15 秒，直接进页内 WebViewPlayer（直链 .m3u8/.mp4
+    ///   也由 WKWebView 原生播，终局回退）。
+    private func playEmbedLine(_ line: PlayLine, skipExtraction: Bool = false) {
         guard let embedURL = URL(string: line.url) else {
             failureReason = "这条线路的地址不对，播不了"
             status = .failed("这条线路的地址不对，播不了")
@@ -1234,7 +1249,9 @@ final class PlayerViewModel: ObservableObject {
         // Fix B wall-first：嵌页 host 属于 playmogo/dood 等墙后家族时，URLSession
         // 解流注定过不了 CF 挑战（探针：playmogo 403 + Cf-Mitigated: challenge），
         // 跳过解流、直接进页内 WebViewPlayer（0 等待，不耗 2 秒 blob 收尾）。
-        if isWalledEmbedHost(embedURL.host) {
+        // P 通道（CF 墙 v3）：skipExtraction 时同样跳过解流——这个 host 的原生
+        // 已知不通，解流只会烧 15 秒，直接进页内 WebViewPlayer。
+        if skipExtraction || isWalledEmbedHost(embedURL.host) {
             isResolvingEmbed = false
             webViewURL = embedURL
             status = .playing
@@ -1795,10 +1812,21 @@ final class PlayerViewModel: ObservableObject {
             // 注意：无扩展名、无 hint 的直链与嵌页在此分不出——按任务约定，
             // 拦截器已失败的前提下优先当嵌页回 WebView（解流解不出仍会落到
             // 页内 WebView，不会静默丢线）。
+            // P 通道（CF 墙 v3）：host 学到的模式是 browser_required / degraded 时，
+            // 直链也不走“不是嵌页”的排除——WKWebView 原生播 .m3u8/.mp4，是终局回退
+            //（routeLine 里 P 通道会跳过解流、直接进页内 WebView）。
+            // 门控：P 通道只认“取流层失败”（播单/分片拉取失败，或分层未知）——
+            // 播放器本身失败（.playback）不是墙的问题，不许借 P 通道绕过去；
+            // 404/FairPlay/密钥过期在上面已经提前 return 了，到这里的都是
+            // 非 404 的失败。`current` 是实际失败的那个 URL（解流后可能是
+            // 媒体 host），不是 line.url——按实际被挑战的 host 决策。
+            let pLaneHost = CFSessionCoordinator.shared.shouldPreferWebViewPlayback(urlString: current)
+            let pLaneFetchStage = failureStage == nil
+                || failureStage == .playlistFetch || failureStage == .segmentFetch
             if currentEngine == .nativeIntercepted,
-               !PlaybackEngine.isDirectMediaURL(current),
-               !["mp4", "direct", "avplayer", "hls", "m3u8", "native"].contains(
-                   (currentLine?.playerHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+               ((pLaneHost && pLaneFetchStage) || !PlaybackEngine.isDirectMediaURL(current)),
+               ((pLaneHost && pLaneFetchStage) || !["mp4", "direct", "avplayer", "hls", "m3u8", "native"].contains(
+                   (currentLine?.playerHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())),
                !hasTriedFallback(url: current, engine: .webView),
                let line = currentLine {
                 markFallbackTried(url: current, engine: .webView)

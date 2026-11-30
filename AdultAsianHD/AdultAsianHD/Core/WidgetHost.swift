@@ -303,6 +303,13 @@ final class WidgetHost: @unchecked Sendable {
                 .map { $0.hasPrefix(".") ? String($0.dropFirst()) : $0 }
                 .filter { !$0.isEmpty }
         }()
+        // 通关导航页：模块在 WidgetMetadata.warmupURL 里声明（CF 墙站被挑战后，
+        // 协调器导航到这个真实页面通关；没声明 = nil，协调器退回站首页）。
+        let warmupURL: String? = {
+            guard let raw = metaDict["warmupURL"] as? String else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
         let meta = WidgetMeta(
             id: metaId,
             title: metaTitle,
@@ -312,7 +319,8 @@ final class WidgetHost: @unchecked Sendable {
             author: (metaDict["author"] as? String)?.nilIfEmpty,
             site: siteString(from: metaDict),
             checkTimeouts: checkTimeouts,
-            forceTransportHosts: forceTransportHosts
+            forceTransportHosts: forceTransportHosts,
+            warmupURL: warmupURL
         )
 
         // 取模块清单（超集，三路，比 Rex 更宽松）：
@@ -344,6 +352,10 @@ final class WidgetHost: @unchecked Sendable {
         }
 
         builtSucceeded = true
+        // CF 协调器注册：模块的 warmupURL + site（会话键的顶层站）记下来，
+        // 以后该模块的请求被挑战时，协调器知道导航到哪个真实页面通关。
+        // 重建/重导模块时覆盖写，幂等。
+        CFSessionCoordinator.shared.registerModule(meta.id, site: meta.site, warmupURL: meta.warmupURL)
         return BuiltHost(context: context, meta: meta, modules: modules, exceptionBox: box, requestInterceptor: interceptor, httpRegistry: httpRegistry, timerRegistry: timerRegistry, nativePromiseConstructor: nativePromiseConstructor)
     }
 
@@ -1975,13 +1987,24 @@ final class WidgetHost: @unchecked Sendable {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        let (raw, response) = try await DiagnosticHTTPClient.shared.data(
-            for: request,
-            source: "widget",
-            preservedHeaders: headers,
-            timeout: timeout,
-            cookieScope: cookieScope
-        )
+        // CF 墙协调（v3）：顺路原样返回；挑战才介入（通关 → canary → 学模式）。
+        // N 通道仍是 DiagnosticHTTPClient.data（闭包里调）；WP 桥不走这里。
+        // preservedHeaders 取请求自身的头——协调器重放/canary 时可能换了
+        // URL/方法/合并了浏览器 cookie，DoH 回退重建请求必须跟当前请求走，
+        // 不能拿原请求的 headers。
+        let (raw, response) = try await CFSessionCoordinator.shared.execute(
+            request: request,
+            topLevelSite: CFSessionCoordinator.shared.topLevelSite(forModule: cookieScope),
+            warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope)
+        ) { req in
+            try await DiagnosticHTTPClient.shared.data(
+                for: req,
+                source: "widget",
+                preservedHeaders: req.allHTTPHeaderFields ?? [:],
+                timeout: timeout,
+                cookieScope: cookieScope
+            )
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         // finalUrl：重定向后的最终落点（URLSession 的 response.url 与 DoH 的
         // 末跳 response.url 都是最终 URL）；javtiful 的钩子靠它切 R2 直链，

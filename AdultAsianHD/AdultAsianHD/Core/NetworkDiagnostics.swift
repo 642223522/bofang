@@ -606,6 +606,10 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         // sessionLock -> DoH 锁是唯一顺序，无反向嵌套、无死锁。
         DoHFallbackClient.shared.resetForNetworkChange()
         sessionLock.unlock()
+        // CF 协调器：网络代 bump，clearance 标记未验证，canary 重验——
+        // 不删 cookie（v3）。锁外调：协调器只拿自己的锁，不碰 ND，
+        // 不存在锁顺序问题。
+        CFSessionCoordinator.shared.noteNetworkChange()
     }
 
     /// 锁内解析当前 session（代理变化时轮换，与旧 currentSession() 同一套
@@ -658,6 +662,11 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             DoHFallbackClient.shared.resetForNetworkChange()
         }
         sessionLock.unlock()
+        if changed {
+            // CF 协调器：代理变了 = 网络代变了（出口 IP 可能换了，clearance
+            // 未必还认），clearance 标未验证，canary 重验——不删 cookie。
+            CFSessionCoordinator.shared.noteNetworkChange()
+        }
         return (nowProxy, epoch)
     }
 
@@ -686,6 +695,10 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             DoHFallbackClient.shared.resetForNetworkChange()
         }
         sessionLock.unlock()
+        if proxyChanged {
+            // CF 协调器：同上（stale-socket 重试时发现代理变了）。
+            CFSessionCoordinator.shared.noteNetworkChange()
+        }
     }
 
     private func rotateSessionLocked(preserveCookies: Bool) {
@@ -719,6 +732,23 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         session.configuration.httpCookieStorage?.removeCookies(since: .distantPast)
+    }
+
+    /// 原生 jar 读口（CF 协调器用）：取当前会话的 cookie 仓里该 URL 能用的
+    /// cookie（未过期；domain/path/Secure 由 HTTPCookieStorage.cookies(for:)
+    /// 按 RFC 过滤过）。只读，不触发会话轮换/代理同步（读口不该有副作用）。
+    /// v3 设计时以为“原生 jar 没有对外读口”，其实 session.configuration
+    /// 的 httpCookieStorage 就能读（轮换拷 cookie 用的就是它）——
+    /// 协调器靠这个口拿到原生 Set-Cookie 轮换的新值（__cf_bm 等），
+    /// 不再只靠浏览器仓的旧值。
+    func nativeCookies(for url: URL) -> [HTTPCookie] {
+        sessionLock.lock()
+        let storage = session.configuration.httpCookieStorage
+        sessionLock.unlock()
+        let now = Date()
+        return (storage?.cookies(for: url) ?? []).filter {
+            $0.expiresDate == nil || $0.expiresDate! > now
+        }
     }
 
     // MARK: - 严格 URL 校验与错误分类
