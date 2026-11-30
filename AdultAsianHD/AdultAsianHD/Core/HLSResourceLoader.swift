@@ -184,27 +184,57 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         defer { stateLock.unlock() }
         return _preflightPlaylistIsM3U8
     }
-    /// 最近一次失败的分层与状态码（供 markFailed 组分层错误上报，账本复用）。
-    private var _lastFailureStage: PlaybackFailureStage?
-    var lastFailureStage: PlaybackFailureStage? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _lastFailureStage
+    /// 分层失败的原子快照（P2-3.3）：stage/statusCode/url 一次取完——
+    /// 每个 loadingRequest 各起一个 Task 跑 handle()，并发写失败记录时，
+    /// 分开读三个属性会读到撕裂的三元组（stage 是这次的、code 是上次的）。
+    /// `conflicted`（R9-2）：同一 URL 曾有两个具体状态码打架（404 对
+    /// 403），statusCode 已被置 nil——这个 nil 是“有冲突的证据”，不是
+    /// “没证据”，后来再来具体码也不能把它恢复；只有成功加载
+    ///（clearFailure）或 LRU 驱逐才能解开。调用方不用读它，它只影响
+    /// 下一次 recordFailure 的写入。
+    struct PlaybackFailureSnapshot {
+        var stage: PlaybackFailureStage?
+        var statusCode: Int?
+        var url: URL?
+        var conflicted: Bool = false
     }
-    private var _lastFailureStatusCode: Int?
-    var lastFailureStatusCode: Int? {
+    /// 最近一次失败的分层与状态码（供 markFailed 组分层错误上报，账本复用）。
+    /// 一次写全、一次读全；下面三个单值属性只是从快照派生（CustomPlayerView
+    /// 读 statusCode 做 404 兜底，单值读没有撕裂问题）。
+    private var _lastFailure: PlaybackFailureSnapshot?
+    var lastFailureSnapshot: PlaybackFailureSnapshot? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _lastFailureStatusCode
+        return _lastFailure
+    }
+    /// R5-1：按失败 URL 分记的快照（[URL 绝对字符串: 快照] + 插入顺序，
+    /// 上限 64 条，超了丢最旧的）。只读“最近一次”防不住跨请求归因——
+    /// 两个分片并发失败时，A 的 markFailed 会读到 B 的快照（stage 是 B
+    /// 的、code 是 B 的、host 也是 B 的）；按实际失败 URL 查才归得对。
+    /// 查不到就是没有归属明确的证据（R6-1：不再回落到 _lastFailure，借
+    /// 别的请求的快照就是张冠李戴）。R8-2：条目是该 URL 最新一次失败，
+    /// 直到同一 URL 成功加载一次才清掉（见 clearFailure）。
+    private var _failuresByURL: [String: PlaybackFailureSnapshot] = [:]
+    private var _failureURLOrder: [String] = []
+    private static let maxFailuresByURL = 64
+    /// 按实际失败 URL 取分层快照（R5-1）；查不到返回 nil，调用方不用
+    /// 全局快照兜底（R6-1）。一次锁里读完，不撕裂。
+    func failureSnapshot(for url: URL) -> PlaybackFailureSnapshot? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _failuresByURL[url.absoluteString]
+    }
+    var lastFailureStage: PlaybackFailureStage? {
+        lastFailureSnapshot?.stage
+    }
+    var lastFailureStatusCode: Int? {
+        lastFailureSnapshot?.statusCode
     }
     /// 最近一次失败的请求 URL（C6 修 round 2：供 markFailed 的 P 通道查——
     /// 分片失败时真正失败的是分片/CDN host，不是播单 host；loader 按线新建，
     /// 记录只属于当前这条线的加载，不会串到别的线）。
-    private var _lastFailureURL: URL?
     var lastFailureURL: URL? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _lastFailureURL
+        lastFailureSnapshot?.url
     }
     /// 播单里见过的 #EXT-X-TARGETDURATION（秒）：seek 容差/看门狗预算的
     /// 分片时长来源 1（最准）。rewritePlaylist 逐行改写时顺带记录；
@@ -345,6 +375,25 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     private func handle(loadingRequest: AVAssetResourceLoadingRequest, originalURL: URL) async {
         if Task.isCancelled { return }
+        // R9-1（ChatGPT P2-1 的缓存命中一半）：新的 loadingRequest 就是
+        // 该 URL 的一次新尝试——本次尝试的证据从零开始，先清掉旧条目。
+        // 这覆盖下面两处缓存命中早返（key 缓存、range 缓存）与播单缓存命
+        // 中：缓存命中也是本次尝试成功服务了内容，旧失败记录不应留给
+        // 后来一次非 loader 失败（解码错误等）去读、误走 404 快切。
+        // 语义是“尝试证据重置”，不是 URL 健康判定：清掉只代表“本次尝
+        // 试还没失败”，不代表该 URL 现在能拉通。
+        // 锁规矩：handle() 全程不持 stateLock，clearFailure 自己拿锁。
+        // 交错窗口：新的 loadingRequest 只由 AVPlayer 在旧请求完结/报
+        // 错后发出（loader 内没有重发 handle() 的循环）；入口清理最多
+        // 让一次旧失败的读数落到通用梯子（安全回退），绝不会误判 404。
+        // Key 用 originalURL（本次尝试被问的地址）：R10-1 起失败记录
+        // 按被问地址记（见 recordFailure），落点只留在快照的 url 字段
+        // 里供 P 通道探 host 用；播放器侧的查找（errorLog URI、线 URL）
+        // 用的也是被问地址，三边同一身份，入口清才清得掉、查才查得到。
+        // 已知残留（不修）：旧请求晚于另一成功请求完成、重新写入失败记
+        // 录——那需要尝试 ID 关联才分得清，超出本次范围；无成功
+        // intervening 时读到的仍是该 URL 最新已知失败，切线是合理结果。
+        clearFailure(for: originalURL)
         let isKey = isKeyURL(originalURL)
         let isPlaylistURL = originalURL.pathExtension.lowercased() == "m3u8"
         // 密钥缓存：同一 key URI 只拉一次（轮换即换新 URI，旧缓存自然失效）。
@@ -372,15 +421,21 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             // originalURL），不重拉（一次性 token 拉两次就废）。缓存命中时
             // 用合成 200 响应走同一条处理链（预检也照记）；Range 请求不走
             // 缓存（播单正常是整取，Range 是旧行为兜底）。
+            // R8-2：只有真正发上游拉回来的才算“成功加载”——播单缓存
+            // 命中（合成 200）是旧内容复用，不是该 URL 当前状态的新证据，
+            // 不清失败条目（否则会把缓存之后新记的失败也抹掉）。
             let (data, response): (Data, URLResponse)
+            let servedFromPlaylistCache: Bool
             if isPlaylistURL, range == nil,
                let cached = playlistCache?.text(for: originalURL.absoluteString),
                let synthetic = HTTPURLResponse(url: cached.finalURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil) {
                 data = Data(cached.text.utf8)
                 response = synthetic
+                servedFromPlaylistCache = true
             } else {
                 let fetchTier: ResponseSizeTier = isPlaylistURL ? .playlist : (isKey ? .playlist : .segment)
                 (data, response) = try await fetch(url: originalURL, range: range, tier: fetchTier)
+                servedFromPlaylistCache = false
             }
             guard let http = response as? HTTPURLResponse else {
                 recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil, url: originalURL)
@@ -392,17 +447,26 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             // 用新 key URI 再拉一次；仍失败再触发一次重铸，才报失败切线。
             if isKey, (http.statusCode == 401 || http.statusCode == 403) {
                 if let keyData = await retryKeyAfterPlaylistRefresh(failedKeyURL: originalURL) {
+                    // R8-2：重拉播单后密钥拿到了——旧 key URL 的失败条目
+                    // 是陈旧的，清掉（重拉里播单与新 key URI 的成功也各清
+                    // 各的，见 retryKeyAfterPlaylistRefresh）。R10-1 起
+                    // 记录按被问地址记，只清 originalURL 一处就够了。
+                    clearFailure(for: originalURL)
                     finish(loadingRequest, data: keyData, contentType: "public.data", byteRangeAccessSupported: false, totalLength: keyData.count)
                     return
                 }
-                recordFailure(stage: .keyFetch, statusCode: http.statusCode, url: originalURL)
+                recordFailure(stage: .keyFetch, statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
                 _ = await onKeyAuthFailed?()
                 loadingRequest.finishLoading(with: Self.keyAuthError(status: http.statusCode))
                 return
             }
             guard (200...299).contains(http.statusCode) else {
                 // 分层记录：播单非 2xx / 密钥非 2xx / 分片非 2xx 各记各的层。
-                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: originalURL)
+                // P2-3.1：快照的 url 记重定向落点 http.url——播单被 301
+                // 到别的 host 时，失败的 host 是落点，不是起点（P 通道
+                // 探 host 用它）。但 map 的 key 是被问地址（R10-1：查
+                // 找与清理都按被问地址，见 recordFailure）。
+                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
                 loadingRequest.finishLoading(with: Self.httpError(status: http.statusCode))
                 return
             }
@@ -425,6 +489,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 await computeHostSplitDecisions(for: text, baseURL: finalURL)
                 await ensureSegmentProxyIfNeeded()
                 playlistCache?.store(text: text, finalURL: finalURL, for: originalURL.absoluteString)
+                // R8-2：播单 2xx 拉回来了——该 URL 的旧失败条目是陈旧的，
+                // 清掉；但缓存命中（合成 200）不算新证据，不清（见上）。
+                // R10-1：记录按被问地址记，清 originalURL（finalURL 是
+                // 落点，只留在快照里，不当 key）。
+                if !servedFromPlaylistCache {
+                    clearFailure(for: originalURL)
+                }
                 let rewritten = rewritePlaylist(text, baseURL: finalURL)
                 let out = Data(rewritten.utf8)
                 finish(loadingRequest, data: out, contentType: nil, byteRangeAccessSupported: false, totalLength: out.count)
@@ -433,7 +504,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             // .m3u8 地址拉回来的却不是 M3U8 体（挑战页/报错页）：预检失败，
             // 分层记播单层，不要把挑战页当播单喂给 AVPlayer。
             if isPlaylistURL {
-                recordFailure(stage: .playlistFetch, statusCode: http.statusCode, url: originalURL)
+                // P2-3.1：同上，快照 url 记重定向落点；key 用被问地址。
+                recordFailure(stage: .playlistFetch, statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
                 loadingRequest.finishLoading(with: Self.httpError(status: http.statusCode, detail: "播单拉取失败：响应不是 M3U8"))
                 return
             }
@@ -444,8 +516,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             if isKey {
                 logKey(host: originalURL.host, status: http.statusCode, bytes: outData.count)
                 cacheKey(originalURL, data: outData)
+                // R8-2：密钥 2xx 拉回来了——该 URL 的旧失败条目是陈旧的，
+                // 清掉（R10-1：记录按被问地址记，清 originalURL）。
+                clearFailure(for: originalURL)
                 finish(loadingRequest, data: outData, contentType: "public.data", byteRangeAccessSupported: false, totalLength: outData.count)
             } else {
+                // R8-2：分片/单文件 2xx 拉回来了——同上，清掉旧失败条目。
+                clearFailure(for: originalURL)
                 finish(
                     loadingRequest,
                     data: outData,
@@ -534,6 +611,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         guard let (data, response) = try? await fetch(url: playlist, range: nil),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else { return nil }
+        // R8-2：重拉播单成功了——播单 URL 的旧失败条目是陈旧的，清掉
+        //（R10-1：记录按被问地址记，清 playlist）。
+        clearFailure(for: playlist)
         let finalPlaylistURL = http.url ?? playlist
         let text = String(decoding: data, as: UTF8.self)
         let keyURI = extractKeyURI(from: text, baseURL: finalPlaylistURL) ?? failedKeyURL.absoluteString
@@ -541,6 +621,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         guard let (keyData, keyResponse) = try? await fetch(url: keyURL, range: nil),
               let keyHTTP = keyResponse as? HTTPURLResponse,
               (200...299).contains(keyHTTP.statusCode) else { return nil }
+        // R8-2：新 key URI 也 2xx 拉回来了——同上，清掉它的旧失败条目。
+        clearFailure(for: keyURL)
         cacheKey(keyURL, data: keyData)
         return keyData
     }
@@ -1048,15 +1130,87 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     /// 分层失败记录（供 markFailed 组分层错误上报，账本复用）。
-    /// `url` 是本次失败的请求 URL（播单/key/分片各自的实际地址——重定向后
-    /// 的最终落点由调用方传 originalURL，host 不会错；P 通道靠它查真正
-    /// 失败的 host，见 C6）。
-    private func recordFailure(stage: PlaybackFailureStage, statusCode: Int?, url: URL) {
+    /// `url` 是本次失败的实际地址（播单/key/分片各自的地址——重定向后
+    /// 的最终落点由调用方传 http.url ?? originalURL，host 不会错；P 通道
+    /// 靠它查真正失败的 host，见 C6）。`requestURL` 是 map 的 key——被
+    /// 问地址（不传时默认等于 url）：R10-1 统一身份——记录、清理、查找
+    /// 三边都按被问地址（errorLog URI、线 URL、handle() 入口清用的都
+    /// 是它）；以前 key 用落点时，新尝试的入口清清不到它、markFailed
+    /// 的查找也查不到它（ChatGPT round-9 P2）。三个字段在同一把锁里
+    /// 一次写全，markFailed 一次读全，不撕裂（P2-3.3）。R5-1：同时按
+    /// URL 分记一份（_failuresByURL，上限 64 条）——单条“最近一次”
+    /// 快照防撕裂但防不住跨请求归因，并发分片失败时 markFailed 要按
+    /// 实际失败 URL 查。
+    /// R8-2 生命周期：条目是该 URL 最新一次失败的记录，直到同一 URL
+    /// 成功加载一次才清掉（见 clearFailure）；没有成功 intervening 时，
+    /// 读到的仍是最新一次失败——那时该 URL 最新已知状态本就是失败。
+    /// R9-1：handle() 入口先清一次——新 loadingRequest 是新尝试，本次
+    /// 尝试的证据从零开始（含缓存命中早返）。R9-2：conflicted 的条目
+    /// 码恒为 nil，直到成功加载或驱逐才解开。
+    private func recordFailure(stage: PlaybackFailureStage, statusCode: Int?, url: URL, requestURL: URL? = nil) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        _lastFailureStage = stage
-        _lastFailureStatusCode = statusCode
-        _lastFailureURL = url
+        let snapshot = PlaybackFailureSnapshot(stage: stage, statusCode: statusCode, url: url)
+        _lastFailure = snapshot
+        // R10-1：key 是被问地址，不是落点——snapshot.url 仍是落点
+        //（P 通道探 host 用它），key 与 url 是两个身份，别混了。
+        let key = (requestURL ?? url).absoluteString
+        // R8-1（改 R7-2 的粘住规则）：只有两个具体状态码不一致才算
+        // 含糊、置 nil——nil 码不是证据，不参与含糊判定。
+        // R9-2：冲突的 nil 是粘住的——一旦两具体码打架置了 conflicted，
+        // 后来再来具体码也不恢复（第三个 404 可能只是另一并发请求的
+        // 结果，不能证明当前尝试就是 404）；只有成功加载
+        //（clearFailure）或 LRU 驱逐才能解开。取舍是故意的：误快切
+        //（把能播的线切掉）比走通用梯子（对缺失源多试几个引擎、慢一点）
+        // 更伤播放；URL 若真的持续 404、某次成功清掉之前，快切一直不
+        // 开——这是为正确性付的代价。
+        // 真值表（旧 / 新 / 存，C = 已冲突）：404/404→404；403/403→
+        // 403；404/403→nil+C；403/404→nil+C；nil/404→404；404/nil→
+        // 404；nil/nil→nil；(nil,C)/404→nil+C；(nil,C)/403→nil+C；
+        // (nil,C)/nil→nil+C。无冲突时 R8-1 的 7 行原样成立。
+        // stage/url 仍取最新一次——同 URL 的 stage 由 URL 本身决定，
+        // 不会串到别的请求。
+        var stored = snapshot
+        if let existing = _failuresByURL[key] {
+            if existing.conflicted {
+                // 已冲突：保持 nil + conflicted，不论新码是什么。
+                stored.statusCode = nil
+                stored.conflicted = true
+            } else if let existingCode = existing.statusCode, let newCode = snapshot.statusCode {
+                if existingCode != newCode {
+                    stored.statusCode = nil
+                    stored.conflicted = true
+                }
+            } else if let existingCode = existing.statusCode {
+                stored.statusCode = existingCode
+            }
+        }
+        _failuresByURL[key] = stored
+        _failureURLOrder.removeAll(where: { $0 == key })
+        _failureURLOrder.append(key)
+        while _failureURLOrder.count > Self.maxFailuresByURL {
+            let oldest = _failureURLOrder.removeFirst()
+            _failuresByURL.removeValue(forKey: oldest)
+        }
+    }
+
+    /// 清掉某 URL 的失败条目（R8-2）：该 URL 成功加载一次后，旧的失败
+    /// 记录就是陈旧的——再留着，后来另一场失败没自己的证据时兜底会读
+    /// 到它、误走 404/410 梯子（ChatGPT P2-1：被容忍的重载 404 残留）。
+    /// R9-1：handle() 入口也调它——新尝试开始时先清旧条目（含缓存命中
+    /// 早返）。清条目同时清掉 R9-2 的 conflicted 标志（整条删掉）。
+    /// 只清按 URL 分记的那份；_lastFailure 不动（它的派生属性在 loader
+    /// 外已无读者）。与 recordFailure 同款锁规矩：自己拿锁，调用时不
+    /// 许已持锁（handle() 里各调用点都不持锁）。
+    /// 注意不做 consume-on-read：播放器失败可以不走拦截器（直连分片失
+    /// 败不进 recordFailure——errorLog URI 路径就是为它存在的），消费
+    /// 会饿死后来的直连失败查找；条目须留到成功 supersede 它为止。
+    private func clearFailure(for url: URL) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let key = url.absoluteString
+        _failuresByURL.removeValue(forKey: key)
+        _failureURLOrder.removeAll(where: { $0 == key })
     }
 
     /// 预检记录：只记第一次拉 playlist 的结果（直接用、不丢弃）。

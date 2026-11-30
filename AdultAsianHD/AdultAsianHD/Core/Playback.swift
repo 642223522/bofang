@@ -1068,7 +1068,9 @@ final class PlayerViewModel: ObservableObject {
             // 铸不出/超时/空线：摘掉失败标记，重调 markFailed 走正常切线梯子。
             // 失败 URL 仍在 recastAttemptedURLs 里，重调时重铸分支跳过，不循环。
             failedURLs.remove(failedURL)
-            markFailed(reason, stage: stage, httpStatusCode: statusCode)
+            // P2-3.2：把失败 URL 传进去（就是当前线 URL，过顶部“旧回调”
+            // 护栏；P 通道探针拿它做 errorLog URI 之后的后备）。
+            markFailed(reason, stage: stage, httpStatusCode: statusCode, failedURL: URL(string: failedURL))
             return
         }
         if !lines.contains(where: { $0.url == first.url }) {
@@ -1625,6 +1627,58 @@ final class PlayerViewModel: ObservableObject {
     /// - 非原生容器且没集成软解：报明确错误（需要软解播放器），不无意义重试。
     /// 先试下一条没失败过的线，都失败才报 failed。
     /// 终局（切线/报 failed）时账本定 stage 与三路判定；分层明确的失败才写路线记忆。
+    /// 回环地址判定（P2-3.2）：播放器经代理时看到的是 127.0.0.1 入口，
+    /// errorLog/failedURL 里的回环地址探不出墙，P 通道要跳过它。
+    private static func isLoopbackURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        // R5-6：IPv4 映射的 IPv6 写法 ::ffff:127.0.0.1 也是回环。
+        if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "::ffff:127.0.0.1" {
+            return true
+        }
+        // R7-4：127.0.0.0/8 全段都是回环。点分十进制按数字段解析，别用
+        // "127." 前缀（"127.0.0.1.evil.com" 也会命中前缀）；每段都必须
+        // 是 0...255 的数字（"127.999.999.999" 这种畸形 host 不算回环，
+        // 它根本探不了，P 通道不该为它跳过）。
+        if isLoopbackIPv4(host) { return true }
+        // IPv4 映射的 IPv6：压缩形 "::ffff:" 或展开形 "0:0:0:0:0:ffff:"
+        // 之后是 IPv4 地址——点分形走点分检查（::ffff:127.1.0.1）；
+        // 十六进制形必须是恰好两个 hextet 且都解析得出，第一个 hextet
+        // 的高字节是 0x7f 才算（::ffff:7f01:1 = 127.1.0.1；
+        // ::ffff:7f00:xyz 这种畸形 hextet 解析失败，不算）。
+        for prefix in ["::ffff:", "0:0:0:0:0:ffff:"] {
+            guard host.hasPrefix(prefix) else { continue }
+            let rest = String(host.dropFirst(prefix.count))
+            if rest.contains(".") { return isLoopbackIPv4(rest) }
+            // R8-3：同 isLoopbackIPv4——默认 split 丢空段，"7f00::1"
+            // 会被切成 ["7f00","1"] 误判回环；不丢空段后它是 3 段，直接拒掉。
+            let parts = rest.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let first = UInt16(parts[0], radix: 16),
+                  UInt16(parts[1], radix: 16) != nil,
+                  first >> 8 == 0x7f else { return false }
+            return true
+        }
+        return false
+    }
+
+    /// 点分十进制 IPv4 是否在 127.0.0.0/8 内（R7-4）：4 段、每段纯数字
+    /// 且 0...255、首段 127。
+    /// R8-3：split 必须 omittingEmptySubsequences: false——默认会丢空段，
+    /// "127..0.1.2" 会被切成 ["127","0","1","2"] 误判回环（"127.0.0.1."
+    /// 同病，尾段空串也被丢掉）；每段还须非空且全是 ASCII 数字（Int 会
+    /// 认 "+5" 这类写法，注释说的“纯数字”要靠这道校验才真成立）。
+    private static func isLoopbackIPv4(_ host: String) -> Bool {
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4,
+              octets.allSatisfy({ !$0.isEmpty }),
+              octets.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let first = Int(octets[0]), first == 127 else { return false }
+        return octets.allSatisfy { part in
+            guard let value = Int(part) else { return false }
+            return (0...255).contains(value)
+        }
+    }
+
     func markFailed(
         _ reason: String,
         stage: PlaybackFailureStage? = nil,
@@ -1647,9 +1701,22 @@ final class PlayerViewModel: ObservableObject {
         // 不拦的话第二次会把刚切上的下一条线也误标失败。
         guard let current = currentURL?.absoluteString, !failedURLs.contains(current) else { return }
         // 分层：调用方传来的 stage 优先，否则用拦截器记的分层。
-        let failureStage = stage ?? resourceLoader?.lastFailureStage
+        // P2-3.3：快照一次读全再派生——分开读三个属性会被并发 handle()
+        // 撕裂（stage 是这次的、code 是上次的）。
+        // R5-1：按实际失败 URL 查，不只读“最近一次”——并发 handle()
+        // 交错写快照时，最近一次可能是别的请求的失败（A 分片 403、B
+        // 分片 404，markFailed 读错 stage/code/host）。
+        // R6-1：先查 errorLog URI 的快照，查不到再查 failedURL 的快照，
+        // 两处都查不到就是“没有归属明确的证据”，loaderSnapshot = nil——
+        // 不再回落到最近一次快照：借别的请求的快照就是原来的张冠李戴，
+        // 只是发生得少一点。stage/statusCode 这时只认调用方传来的值，
+        // 没有就走通用梯子（信息少一点，但绝不会归错 host/stage）。
+        let errorLogURL = lastPlayerErrorURI.flatMap { URL(string: $0) }
+        let loaderSnapshot = errorLogURL.flatMap { resourceLoader?.failureSnapshot(for: $0) }
+            ?? failedURL.flatMap { resourceLoader?.failureSnapshot(for: $0) }
+        let failureStage = stage ?? loaderSnapshot?.stage
         // 状态码：调用方（播放器视图的 errorLog）优先，否则用拦截器记的。
-        let failureStatusCode = httpStatusCode ?? resourceLoader?.lastFailureStatusCode
+        let failureStatusCode = httpStatusCode ?? loaderSnapshot?.statusCode
         // 404/410 说明服务端根本没有该片源（如 memojav 缺号），跳过同线引擎升级，直接切备用线。
         let isNotFound = (failureStatusCode == 404 || failureStatusCode == 410)
         // FairPlay：拦截器或代理已在播单里见到 skd://，直接明确报错。
@@ -1820,12 +1887,24 @@ final class PlayerViewModel: ObservableObject {
             // 404/FairPlay/密钥过期在上面已经提前 return 了，到这里的都是
             // 非 404 的失败。
             // C6：P 通道查的是真正失败的那个 URL——分片失败时失败的是分片/CDN
-            // host，不是播单 host（loader 记了失败 URL；没有、或不是取流层
-            // 失败时退回 current）。`current` 是当前线路 URL（解流后可能是
-            // 媒体 host），不是 line.url——按实际被挑战的 host 决策。
+            // host，不是播单 host。
+            // P-lane 探针优先级（P2-3.2）：① 播放器 errorLog 的 URI——
+            // 它是 AVPlayer 实际请求失败的地址（直连分片失败不走拦截器，
+            // 只有它知道真正失败的分片/CDN 地址；每线重置、每次失败现记，
+            // 同一线内不会串到别的线）；② 调用方传来的 failedURL（重铸/
+            // 视图传的是线路 URL；回环地址除外——127.0.0.1 探不出墙）；
+            // ③ 拦截器快照的失败 URL（取流层失败时）；④ 当前线路 URL。
+            // 注意：errorLog URI 不能塞进 failedURL 参数——markFailed 顶部
+            // 的护栏会把“failedURL ≠ currentURL”的调用当旧回调直接拦掉，
+            // 失败会被整个吞掉；所以走 ViewModel 里已存的 lastPlayerErrorURI。
             let pLaneProbeURL: String
-            if failureStage == .playlistFetch || failureStage == .segmentFetch || failureStage == .keyFetch,
-               let failed = resourceLoader?.lastFailureURL?.absoluteString {
+            if let errorURI = lastPlayerErrorURI,
+               let errorURL = URL(string: errorURI), !Self.isLoopbackURL(errorURL) {
+                pLaneProbeURL = errorURL.absoluteString
+            } else if let failed = failedURL, !Self.isLoopbackURL(failed) {
+                pLaneProbeURL = failed.absoluteString
+            } else if failureStage == .playlistFetch || failureStage == .segmentFetch || failureStage == .keyFetch,
+                      let failed = loaderSnapshot?.url?.absoluteString {
                 pLaneProbeURL = failed
             } else {
                 pLaneProbeURL = current

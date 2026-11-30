@@ -78,7 +78,11 @@ private enum CFRevalidationOutcome {
     /// RetryAfterClearance 让模块/UI 重新发起。
     case clearedForReissue
     /// 通关失败 / B 也不通：别再烧请求（degraded 只在 B 也判了封禁/挑战时记）。
-    case failed
+    /// `challenge`：只有 canary 明确判了挑战/封禁才为 true——通关失败、
+    /// 传输失败、限流/瞬时失败都是 false（P2-5：.failed 以前不带证据，
+    /// 调用方把所有失败都计了挑战风暴）。`generation` 是重验开始时抓的
+    /// 网络代：计数前先对代，旧代的失败不给新代凑冷却。
+    case failed(challenge: Bool, generation: Int)
 }
 
 /// 每 host 的会话状态。
@@ -380,7 +384,10 @@ final class CFSessionCoordinator: @unchecked Sendable {
         // cf-mitigated: challenge 才重放一次，否则通关后抛 RetryAfterClearance。
         let headerConfirmed = (response as? HTTPURLResponse)?
             .value(forHTTPHeaderField: "cf-mitigated")?.lowercased().contains("challenge") ?? false
-        let mayReplayNatively = isGETLike || headerConfirmed
+        // R6-3：流式 body（httpBodyStream）不可重放——流是只读一次的，
+        // 第一遍原生请求已经把它耗掉，重放会发空 body；所以有流就不重放，
+        // 走 retryAfterClearance（模块重发时带新流）。
+        let mayReplayNatively = (isGETLike || headerConfirmed) && request.httpBodyStream == nil
 
         // 通关 + 验证（同 host 单飞）。
         let outcome = try await revalidateShared(
@@ -390,11 +397,25 @@ final class CFSessionCoordinator: @unchecked Sendable {
         )
         switch outcome {
         case .nativeOK(let replayData, let replayResponse):
-            // 重放的响应就是验证结果：.ok 直接带回，不再发第二次。
+            // 发起者：重放的响应就是验证结果，.ok 直接带回，不再发第二次。
             if let replayData, let replayResponse {
                 return (replayData, replayResponse)
             }
-            throw CFSessionError.retryAfterClearance(host: host, reason: "通关后请重新发起")
+            // Joiner（P1-1）：响应体被剥掉了，自己重放原请求再分类。
+            switch try await replayOwnRequestAfterSharedRevalidation(
+                originalRequest: request, host: host,
+                mayReplayNatively: mayReplayNatively, nativeFetch: nativeFetch
+            ) {
+            case .replayed(let data, let response):
+                return (data, response)
+            case .goBrowser:
+                if mayReplayNatively {
+                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch)
+                }
+                throw CFSessionError.retryAfterClearance(host: host, reason: "已通关，请重新发起")
+            case .retryAfterClearance:
+                throw CFSessionError.retryAfterClearance(host: host, reason: "通关后请重新发起")
+            }
         case .browserOnly:
             // B 通道只在可重放时才自动走（GET/HEAD，或带 cf-mitigated 的 POST）；
             // 不可重放的 POST 别在这里替模块重发，抛 RetryAfterClearance
@@ -405,9 +426,18 @@ final class CFSessionCoordinator: @unchecked Sendable {
             throw CFSessionError.retryAfterClearance(host: host, reason: "已通关，请重新发起")
         case .clearedForReissue:
             throw CFSessionError.retryAfterClearance(host: host, reason: "POST 已通关，请重新发起")
-        case .failed:
-            if learned.noteChallengeFailure(for: host) {
-                throw CFSessionError.needsUser(host: host, reason: "短时间内多次通关失败，请稍后再试")
+        case .failed(let challenge, let generation):
+            // P2-5：只有 canary 明确判了挑战/封禁才计风暴；检查代 +
+            // 计数在同一把锁里做（旧代的失败不给新代凑冷却；锁顺序
+            // 协调器 → 学习库，与 markVerified 同款）。
+            if challenge {
+                let shouldNeedsUser = locked {
+                    guard generation == networkGeneration else { return false }
+                    return learned.noteChallengeFailure(for: host)
+                }
+                if shouldNeedsUser {
+                    throw CFSessionError.needsUser(host: host, reason: "短时间内多次通关失败，请稍后再试")
+                }
             }
             throw CFSessionError.retryAfterClearance(host: host, reason: "通关失败，请稍后重试")
         }
@@ -492,6 +522,11 @@ final class CFSessionCoordinator: @unchecked Sendable {
             bodyHead: Data(result.data.prefix(16 * 1024)),
             method: request.httpMethod ?? "GET"
         )
+        // P2-4：B 通道撞上 429 也记退避（以前只在 N 首试和重放记，
+        // B 路的 429 从来没进过 backoffUntil）。只记退避，不改返回的响应。
+        if case .rateLimited(let retryAfter) = bClass {
+            recordBackoff(host: host, retryAfter: retryAfter)
+        }
         if bClass == .challenge || bClass == .probableChallenge {
             // B 里也被挑战：clearance 过期了。只重验一次、只重试一次。
             if allowRevalidate {
@@ -499,22 +534,51 @@ final class CFSessionCoordinator: @unchecked Sendable {
                     .value(forHTTPHeaderField: "cf-mitigated")?.lowercased().contains("challenge")) ?? false
                 let isGETLike = (request.httpMethod ?? "GET").uppercased() == "GET"
                     || (request.httpMethod ?? "GET").uppercased() == "HEAD"
+                // R6-3：同 execute——流式 body 不可重放（见上）；这里两处
+                // 都用同一个本地值（revalidateShared 与 joiner helper），
+                // 别各算各的，免得又分叉。
+                let mayReplayNatively = (isGETLike || bHeaderConfirmed) && request.httpBodyStream == nil
                 let outcome = try await revalidateShared(
                     host: host, topLevelSite: topLevelSite, warmupURL: warmupURL,
                     originalRequest: request,
-                    mayReplayNatively: isGETLike || bHeaderConfirmed,
+                    mayReplayNatively: mayReplayNatively,
                     mirrorToken: mirrorToken, nativeFetch: nativeFetch
                 )
                 switch outcome {
                 case .nativeOK(let d, let r):
                     if let d, let r { return (d, r) }
-                    throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
+                    // Joiner（P1-1）：响应体被剥掉了，自己重放原请求再分类。
+                    switch try await replayOwnRequestAfterSharedRevalidation(
+                        originalRequest: request, host: host,
+                        mayReplayNatively: mayReplayNatively, nativeFetch: nativeFetch
+                    ) {
+                    case .replayed(let data, let response):
+                        return (data, response)
+                    case .goBrowser:
+                        return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
+                    case .retryAfterClearance:
+                        throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
+                    }
                 case .browserOnly:
                     return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
                 case .clearedForReissue:
                     throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
-                case .failed:
-                    throw CFSessionError.needsUser(host: host, reason: "浏览器通道也被挑战挡住了")
+                case .failed(let challenge, let generation):
+                    // P2-5：canary 明确判了挑战/封禁才算“被挑战挡住”；
+                    // 传输失败/限流不是墙的问题，抛 retryAfterClearance。
+                    // R11-1：同 execute 路径——对代才升级：canary 跑一半时
+                    // 网络切代（G1→G2），旧代的挑战结果不能把新代的请求
+                    // 升级成 needsUser；旧代只落回 retryAfterClearance。
+                    // 不计风暴：这条路本来就不调 noteChallengeFailure。
+                    if challenge {
+                        let isCurrentGeneration = locked {
+                            generation == networkGeneration
+                        }
+                        if isCurrentGeneration {
+                            throw CFSessionError.needsUser(host: host, reason: "浏览器通道也被挑战挡住了")
+                        }
+                    }
+                    throw CFSessionError.retryAfterClearance(host: host, reason: "通关失败，请稍后重试")
                 }
             }
             throw CFSessionError.needsUser(host: host, reason: "浏览器通道也被挑战挡住了")
@@ -555,11 +619,18 @@ final class CFSessionCoordinator: @unchecked Sendable {
     ) async throws -> CFRevalidationOutcome {
         // 重验开始时抓网络代，全程带下去（旧代的重验不许给新代背书）。
         let generation = currentGeneration()
-        let (id, task): (UUID, Task<CFRevalidationOutcome, Error>) = locked {
-            if let existing = revalidations[host] {
+        // P1-1：isSpawner 区分“新建任务”和“加入别人的任务”——joiner
+        // 拿到的 .nativeOK 是发起者的重放响应，响应体要剥掉、自己重放。
+        let (id, task, isSpawner): (UUID, Task<CFRevalidationOutcome, Error>, Bool) = locked {
+            // P2-7：已取消的共享任务还挂在登记里——新等候者别跟着它拿假失败，
+            // 摘掉旧登记、现建一个新任务（清理 Task 只摘 id 对得上的那份，
+            // 旧任务的清理不会误删这里新建的登记）。
+            if let existing = revalidations[host], !existing.task.isCancelled {
                 revalidationWaiters[host, default: 0] += 1
-                return existing
+                return (existing.id, existing.task, false)
             }
+            revalidations.removeValue(forKey: host)
+            revalidationWaiters.removeValue(forKey: host)
             let id = UUID()
             let created = Task<CFRevalidationOutcome, Error> {
                 try await self.revalidate(
@@ -585,7 +656,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
                     }
                 }
             }
-            return (id, created)
+            return (id, created, true)
         }
         do {
             let outcome = try await withTaskCancellationHandler {
@@ -596,9 +667,52 @@ final class CFSessionCoordinator: @unchecked Sendable {
             // 已取消的等候者仍会收到结果——await 返回后补一次检查，
             // 让它按取消退出而不是拿着结果继续走。
             try Task.checkCancellation()
+            // P1-1：joiner 不拿发起者的重放响应——剥掉响应体，调用方
+            // 自己重放原请求（.nativeOK(nil, nil) 是“通关了、自己验”的信号）。
+            if !isSpawner, case .nativeOK = outcome {
+                return .nativeOK(nil, nil)
+            }
             return outcome
         } catch {
             throw error
+        }
+    }
+
+    /// 共享重验的 joiner 自重放（P1-1）：单飞任务只重放了发起者的原请求，
+    /// joiner 拿到的 .nativeOK(nil, nil) 没有响应体——自己重放一次原请求
+    /// 再分类，别把发起者的响应当成自己的。
+    /// - .ok：重放的响应直接用；- 挑战/封禁：走 B（调用方决定 allowRevalidate）；
+    /// - 不可重放/限流/瞬时失败：调用方抛 retryAfterClearance。
+    /// 重放的传输错误原样抛（与发起者路径一致）；限流时记退避。
+    private enum JoinerReplayOutcome {
+        case replayed(Data, URLResponse)
+        case goBrowser
+        case retryAfterClearance
+    }
+
+    private func replayOwnRequestAfterSharedRevalidation(
+        originalRequest: URLRequest,
+        host: String,
+        mayReplayNatively: Bool,
+        nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    ) async throws -> JoinerReplayOutcome {
+        guard mayReplayNatively else { return .retryAfterClearance }
+        let replayRequest = await prepareNativeRequest(originalRequest, host: host, forceCookies: true)
+        let (data, response) = try await nativeFetch(replayRequest)
+        let result = ChallengeClassifier.classify(
+            response: response, bodyHead: Data(data.prefix(16 * 1024)),
+            method: originalRequest.httpMethod ?? "GET"
+        )
+        switch result {
+        case .ok:
+            return .replayed(data, response)
+        case .challenge, .probableChallenge, .forbidden:
+            return .goBrowser
+        case .rateLimited(let retryAfter):
+            recordBackoff(host: host, retryAfter: retryAfter)
+            return .retryAfterClearance
+        case .transient:
+            return .retryAfterClearance
         }
     }
 
@@ -683,7 +797,8 @@ final class CFSessionCoordinator: @unchecked Sendable {
         guard cleared else {
             // 通关没成：不记 degraded（degraded 只留给“N+B 都不通”）；
             // 风暴计数在 execute 的 .failed 分支里记，两次失败后进冷却。
-            return .failed
+            // P2-5：通关失败不是 canary 判的挑战，challenge=false。
+            return .failed(challenge: false, generation: generation)
         }
         // 通关成功：记一次 clearance（网络代快照进 session；mode 不在这里记，
         // 只有重放/canary 验证过才记）。
@@ -715,23 +830,29 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 // 重放没证明 clearance 可用：verified 复位，别让下次
                 // 以为“刚验证过”跳过 canary、直接走 N 再被挑战一次。
                 locked { sessions[host]?.verified = false }
-                return .failed
+                // P2-5：限流不是挑战，challenge=false。
+                return .failed(challenge: false, generation: generation)
             case .transient:
                 locked { sessions[host]?.verified = false }
-                return .failed
+                // P2-5：瞬时失败不是挑战，challenge=false。
+                return .failed(challenge: false, generation: generation)
             }
             // N 不通 → B canary（同一个 URL）。
-            switch await runBrowserCanary(url: originalURL, mirrorToken: mirrorToken) {
+            switch try await runBrowserCanary(url: originalURL, mirrorToken: mirrorToken) {
             case .pass:
                 markVerified(host: host, mode: .browserRequired, generation: generation, firstPathSegment: segment)
                 return .browserOnly
             case .challenged, .forbidden:
                 // C4：degraded 是站级结论，按 host 写（段写会让别的端点
                 // 看不到、也让段 browserRequired 盖掉它）。
-                learned.setMode(.degraded, for: host, firstPathSegment: nil)
-                return .failed
+                // P1-2：走 markDegraded——直接 setMode 会绕过 generation
+                // 守卫，旧代 canary 的失败会被记成新代的。
+                markDegraded(host: host, generation: generation)
+                // P2-5：canary 明确判了挑战/封禁，challenge=true。
+                return .failed(challenge: true, generation: generation)
             case .failed:
-                return .failed
+                // P2-5：canary 传输失败不是挑战，challenge=false。
+                return .failed(challenge: false, generation: generation)
             }
         } else {
             // 不可重放的 POST：通关已做、clearance 已记，mode 不存；
@@ -741,14 +862,18 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 //（下一轮重发直接走 B）；挑战/封禁不记 degraded（G2：这里探的
                 // 是 warmup/首页 GET，不是被挑战的 POST 端点——记 degraded 会
                 // 误降级 GET 还可用的站）；传输失败不记。
-                switch await runBrowserCanary(url: clearTarget, mirrorToken: mirrorToken) {
+                switch try await runBrowserCanary(url: clearTarget, mirrorToken: mirrorToken) {
                 case .pass:
                     markVerified(host: host, mode: .browserRequired, generation: generation, firstPathSegment: segment)
                     return .browserOnly
                 case .challenged, .forbidden:
-                    return .failed
+                    // P2-5：canary 明确判了挑战/封禁，challenge=true
+                    //（G2：这里不记 degraded——探的是 warmup/首页 GET，
+                    // 不是被挑战的 POST 端点——但风暴计数仍要算）。
+                    return .failed(challenge: true, generation: generation)
                 case .failed:
-                    return .failed
+                    // P2-5：canary 传输失败不是挑战，challenge=false。
+                    return .failed(challenge: false, generation: generation)
                 }
             }
             return .clearedForReissue
@@ -789,20 +914,17 @@ final class CFSessionCoordinator: @unchecked Sendable {
     /// 传输失败都算 failed（什么都不存——网络断了不是墙的问题）。
     /// 注意：以前这里“不是挑战就算通”，403 的 host 也会被记成
     /// browserRequired——现在只有 .ok 才 pass。
-    private func runBrowserCanary(url: URL, mirrorToken: UUID? = nil) async -> CanaryResult {
+    private func runBrowserCanary(url: URL, mirrorToken: UUID? = nil) async throws -> CanaryResult {
         guard isForeground else { return .failed }
         // C9：canary 也要持镜像门——它直接调 WebViewFetchChannel，共享 WK 仓
         // 里可能正躺着别的 B 操作的临时镜像 cookie；不持门，canary 会吃到
         // 别人的 session，把“借了别人 cookie 才通”记成 browserRequired。
         // 嵌套进 B 操作时沿用外层的 token（同 token 重入，不排队、不死锁）；
-        // 外面没持门时现领一个新 token。拿不到门（被取消）算 canary 失败，
-        // 不记 mode——revalidateShared 随后按取消退出。
+        // 外面没持门时现领一个新 token。
+        // P2-7：拿不到门（被取消）不再算 canary 失败——取消要原样抛出去，
+        // 共享任务取消了不能留一个假 .failed 给后来加入的等候者。
         let token = mirrorToken ?? UUID()
-        do {
-            try await mirrorGate.acquire(token: token)
-        } catch {
-            return .failed
-        }
+        try await mirrorGate.acquire(token: token)
         defer { mirrorGate.release(token: token) }
         do {
             // C7：canary 必须真正走浏览器——fetchOnce 的原生快路径会先试 N，
@@ -818,9 +940,22 @@ final class CFSessionCoordinator: @unchecked Sendable {
             case .ok: return .pass
             case .challenge, .probableChallenge: return .challenged
             case .forbidden: return .forbidden
-            case .rateLimited, .transient: return .failed
+            case .rateLimited(let retryAfter):
+                // P2-4：canary 撞上 429 也记退避（以前和 .transient 并案，
+                // 只返回 .failed，退避从来没记过）。
+                if let host = url.host?.lowercased() {
+                    recordBackoff(host: host, retryAfter: retryAfter)
+                }
+                return .failed
+            case .transient: return .failed
             }
+        } catch is CancellationError {
+            // R5-4：独立抛出的 CancellationError 也要原样抛——只查
+            // Task.isCancelled 会把它吞成 .failed，留一个假失败给等候者。
+            throw CancellationError()
         } catch {
+            // P2-7：取消原样抛（取消不是失败）；别的错误仍算 .failed。
+            if Task.isCancelled { throw CancellationError() }
             return .failed
         }
     }
@@ -879,6 +1014,16 @@ final class CFSessionCoordinator: @unchecked Sendable {
             sessions[host]?.verified = true
             sessions[host]?.verifiedGeneration = generation
             sessions[host]?.key.networkGeneration = generation
+        }
+    }
+
+    /// 记一次 degraded（P1-2：与 markVerified 同款 generation 守卫——
+    /// 旧代 canary 的 challenged 不能给新代写 degraded；直接调 setMode
+    /// 会绕过这道守卫，setMode 打的是调用时当前代的戳）。
+    private func markDegraded(host: String, generation: Int) {
+        locked {
+            guard generation == networkGeneration else { return }
+            learned.setMode(.degraded, for: host, firstPathSegment: nil)
         }
     }
 
@@ -1036,6 +1181,16 @@ final class CFSessionCoordinator: @unchecked Sendable {
         return cookie.name + "\u{0}" + bare + "\u{0}" + cookie.path
     }
 
+    /// SameSite 的归一化字符串（R7-3）：properties 字典里的值通常是
+    /// String，但 WebKit 也可能给别的表示；String 转换失败时用
+    /// String(describing:) 兜底，别让两边都塌成 nil == nil、把真轮换
+    /// 当成没变。缺失时返回 ""。
+    private static func sameSiteString(_ cookie: HTTPCookie) -> String {
+        guard let raw = cookie.properties?[.sameSitePolicy] else { return "" }
+        if let s = raw as? String { return s }
+        return String(describing: raw)
+    }
+
     /// 一次镜像操作的记录（C1 修 round 2）：实际写进仓的 cookie +
     /// 镜像前同身份已有的 cookie——setCookie 会覆盖同身份的既有 cookie，
     /// 完事只删不恢复会把别人先有的会话 cookie 永久抹掉，所以快照下来恢复。
@@ -1102,14 +1257,53 @@ final class CFSessionCoordinator: @unchecked Sendable {
 
     /// 恢复镜像：删掉本次写进的，再把镜像前已有的逐个写回（C1）。
     /// 只删本次镜像过的身份——没动过的 cookie 一概不碰。
+    /// P2-6：恢复前重读现仓——B 取数期间服务器可能已轮换同身份 cookie
+    ///（Set-Cookie 新值/新过期时间）；轮换过的留着不动，别用旧快照盖回去。
+    /// 现仓里没了的也不复活（服务器/WebKit 删掉的就让它没了）。
+    /// 恢复镜像前的浏览器 cookie（B 取数完把临时镜像清掉、旧的还回去）。
+    /// R5-2 best-effort 说明：读→比→删之间有个窗口，P 通道播放器
+    ///（HLSJS/DASH 视图）会往共享仓写 cookie、WebKit 响应处理也会写，
+    /// 它们不持镜像门；WKHTTPCookieStore 又没有原子 compare-and-delete，
+    /// 所以这个窗口关不死。窗口内恰好轮换了同一身份的 cookie 时，新值
+    /// 会被删掉——但下次 B 取数会重新从原生仓镜像，等于自愈，不会卡死。
+    /// R6-2：比较项扩到 version/portList/SameSite 后窗口本身没变——仍是 best-effort。
     private func restoreMirroredCookies(_ batch: MirroredCookieBatch) async {
         guard !batch.mirrored.isEmpty else { return }
         let store = WKWebsiteDataStore.default().httpCookieStore
-        for cookie in batch.mirrored {
-            await store.deleteCookie(cookie)
+        let now = await store.allCookies()
+        var currentByIdentity: [String: HTTPCookie] = [:]
+        for cookie in now {
+            currentByIdentity[Self.cookieIdentity(cookie)] = cookie
         }
-        for cookie in batch.preexisting {
-            await store.setCookie(cookie)
+        for cookie in batch.mirrored {
+            let id = Self.cookieIdentity(cookie)
+            // 现仓里没了：服务器/WebKit 删掉的，不复活。
+            guard let current = currentByIdentity[id] else { continue }
+            // 值、过期时间、Secure、HTTPOnly 都没变 = 还是我们镜像进去的
+            // 那份：删掉、恢复旧的。任何一项变了 = 服务器轮换过：现仓那份
+            // 留着，不动。R5-2：isSecure/isHTTPOnly 也比——服务器只改属
+            // 性不改值时也算轮换。R6-2：再比 version/portList/SameSite。
+            // R7-3：再比 isSessionOnly + maximumAge + discard（持久属性，
+            // 字典里的值按文档是字符串；SameSite 走 sameSiteString 归一
+            // 化，String 转换失败时 String(describing:) 兜底，别塌成
+            // nil == nil）。这里不宣称“全覆盖”：比的是对会话身份有意义
+            // 的属性集（值、过期、Secure、HTTPOnly、version、portList、
+            // SameSite、session-only、max-age、discard）；读→比→删本身
+            // 不是原子的，见下面的 best-effort 说明。
+            guard current.value == cookie.value,
+                  current.expiresDate == cookie.expiresDate,
+                  current.isSecure == cookie.isSecure,
+                  current.isHTTPOnly == cookie.isHTTPOnly,
+                  current.version == cookie.version,
+                  current.portList == cookie.portList,
+                  Self.sameSiteString(current) == Self.sameSiteString(cookie),
+                  current.isSessionOnly == cookie.isSessionOnly,
+                  (current.properties?[.maximumAge] as? String) == (cookie.properties?[.maximumAge] as? String),
+                  (current.properties?[.discard] as? String) == (cookie.properties?[.discard] as? String) else { continue }
+            await store.deleteCookie(cookie)
+            if let old = batch.preexisting.first(where: { Self.cookieIdentity($0) == id }) {
+                await store.setCookie(old)
+            }
         }
     }
 
@@ -1178,43 +1372,75 @@ private final class CFBrowserMirrorGate {
     private let lock = NSLock()
     private var holder: UUID?
     private var depth = 0
-    private var waiters: [(token: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    // R5-3：等候者带唯一 ID——取消按 ID 摘，不按 token。理论上两个任务
+    // 可能带同一 token 并发入队，按 token 删会删错别人的 continuation
+    //（可达性未证实，修法便宜，先堵上）。release 转交只取队首，不用 ID。
+    private var waiters: [(id: UUID, token: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    /// 同步临界区（编译注：async 里直接调 NSLock.lock()/unlock()，
+    /// Swift 6.2 会警告“跨 suspension point 持锁”；锁只在同步段里拿放，
+    /// 用这层辅助包起来，不跨 await——与协调器的 locked 同款）。
+    @discardableResult
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
 
     /// 取门（可取消）。同一 token 重入时直接进。
     func acquire(token: UUID) async throws {
         while true {
-            lock.lock()
-            if holder == nil {
-                holder = token
-                depth = 1
-                lock.unlock()
-                return
+            // 快捷路（只作参考）：没人持门时直接拿，不挂起。拿不拿的
+            // 最终判定在下面的闭包里——判定与入队必须在同一把锁里做，
+            // 中间不能留空隙：查完放锁再入队会留一个窗口，release 在
+            // 窗口里把门置空后，入队的等候者就再也不会被唤醒（门空着、
+            // 人等着，要等下一个拿门放门周期才醒，甚至一直等下去）。
+            let fastTaken: Bool = locked {
+                if holder == nil {
+                    holder = token
+                    depth = 1
+                    return true
+                }
+                if holder == token {
+                    depth += 1
+                    return true
+                }
+                return false
             }
-            if holder == token {
-                depth += 1
-                lock.unlock()
-                return
-            }
+            if fastTaken { return }
             // 排队等门：挂起后由 release 转交（resume true）或取消摘掉（resume false）。
+            // 判定 + 入队在同一把锁里（见上）；resume 在锁里调也安全：
+            // 被唤醒的任务不碰这把锁（转交后只查取消），锁随 defer 释放，不会卡住。
+            // R5-3：每次排队领一个唯一等候者 ID，取消按 ID 摘（见 waiters 定义）。
+            let waiterID = UUID()
             let handedOver = await withTaskCancellationHandler {
                 await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                    if Task.isCancelled {
-                        // 进来时已经取消了：不等门，直接唤醒自己为 false。
-                        lock.unlock()
-                        cont.resume(returning: false)
-                    } else {
-                        waiters.append((token: token, continuation: cont))
-                        lock.unlock()
+                    locked {
+                        if holder == nil {
+                            holder = token
+                            depth = 1
+                            cont.resume(returning: true)
+                            return
+                        }
+                        if holder == token {
+                            depth += 1
+                            cont.resume(returning: true)
+                            return
+                        }
+                        if Task.isCancelled {
+                            // 进来时已经取消了：不等门，直接唤醒自己为 false。
+                            cont.resume(returning: false)
+                            return
+                        }
+                        waiters.append((id: waiterID, token: token, continuation: cont))
                     }
                 }
             } onCancel: {
-                lock.lock()
-                if let idx = waiters.firstIndex(where: { $0.token == token }) {
-                    let waiter = waiters.remove(at: idx)
-                    lock.unlock()
-                    waiter.continuation.resume(returning: false)
-                } else {
-                    lock.unlock()
+                locked {
+                    if let idx = waiters.firstIndex(where: { $0.id == waiterID }) {
+                        let waiter = waiters.remove(at: idx)
+                        waiter.continuation.resume(returning: false)
+                    }
                 }
             }
             if handedOver {
@@ -1233,18 +1459,18 @@ private final class CFBrowserMirrorGate {
     /// 还门。depth 归零时转交给队首等候者（holder 先改成它的 token 再唤醒，
     /// 避免第三者插队）。
     func release(token: UUID) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard holder == token else { return }
-        depth -= 1
-        guard depth == 0 else { return }
-        if let next = waiters.first {
-            waiters.removeFirst()
-            holder = next.token
-            depth = 1
-            next.continuation.resume(returning: true)
-        } else {
-            holder = nil
+        locked {
+            guard holder == token else { return }
+            depth -= 1
+            guard depth == 0 else { return }
+            if let next = waiters.first {
+                waiters.removeFirst()
+                holder = next.token
+                depth = 1
+                next.continuation.resume(returning: true)
+            } else {
+                holder = nil
+            }
         }
     }
 }
