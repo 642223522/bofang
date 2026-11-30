@@ -910,17 +910,22 @@ final class CustomPlayerController: ObservableObject {
             return
         }
         // HTTP 状态码从 errorLog 取（404 这类 HTTP 失败 errorStatusCode 就是状态码，
-        // 非 HTTP 错误时为 0）；拿不到就退回拦截器记的最近一次失败状态码。
+        // 非 HTTP 错误时为 0）；拿不到就按失败 URL 查拦截器记的快照——先查
+        // errorLog URI，再查本线 URL（R6-1：不再读“最近一次”失败状态码，
+        // 那是本线最近一次失败 fetch 的记录，并发分片失败时会借到别的请求的
+        // 状态码；两处都查不到就留 nil，404 判定走通用梯子）。
         // 传给 markFailed 做 404 判定：404 不走同线引擎升级，直接切备用线。
         let httpStatusCode = (errorEvent?.errorStatusCode).flatMap { $0 > 0 ? $0 : nil }
-            ?? viewModel.resourceLoader?.lastFailureStatusCode
+            ?? errorEvent?.uri.flatMap { URL(string: $0) }
+                .flatMap { viewModel.resourceLoader?.failureSnapshot(for: $0)?.statusCode }
+            ?? viewModel.resourceLoader?.failureSnapshot(for: url)?.statusCode
         // 本次失败自己的 HTTP 状态码（C-P1c）：errorLog 的 errorStatusCode 优先；
         // 拦截器线的失败 errorLog 里没有 HTTP 状态（loader finish 时给的是自定义域
         // NSError），这时取 item.error——domain 是 HLSResourceLoader 时 code 就是
         // 本次失败的 HTTP 状态（httpError/keyAuthError 构造时 code = status）。
         // 不用 loader 的 lastFailureStatusCode：那是本线最近一次失败 fetch 的记录，
         // 播单重载 403 被容忍后仍残留，会让之后无关的失败误走重铸。
-        // 只传给 markFailed 的重铸判定用；404 判定仍用上面带 loader 兜底的那个。
+        // 只传给 markFailed 的重铸判定用；404 判定仍用上面按失败 URL 查的那个。
         let ownStatusCode: Int? = {
             if let code = (errorEvent?.errorStatusCode).flatMap({ $0 > 0 ? $0 : nil }) { return code }
             if let nsError = item.error as NSError?, nsError.domain == "HLSResourceLoader", nsError.code > 0 {
