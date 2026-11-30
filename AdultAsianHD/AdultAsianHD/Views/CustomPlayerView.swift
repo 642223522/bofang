@@ -28,7 +28,9 @@ struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     /// F2 Phase 2：首帧信号的落点——controller 的 playerLayer 指向这里的层。
     /// 强引用无环（controller 不反指本视图；struct 里不能声明 weak）。
-    let controller: CustomPlayerController? = nil
+    /// 声明不带默认值（带默认值 + 显式 init 里再赋值会报 immutable value
+    /// may only be initialized once，run #113 的教训；默认值在 init 参数上）。
+    let controller: CustomPlayerController?
 
     /// 显式 init：构建证实合成 memberwise init 不接受 controller: 参数
     ///（run #111：extra argument 'controller' in call），手写 init 是定论。
