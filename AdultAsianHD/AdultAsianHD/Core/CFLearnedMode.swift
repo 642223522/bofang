@@ -121,6 +121,16 @@ final class CFLearnedModeStore {
         defaults.set(Date().timeIntervalSince1970, forKey: key + ".at")
         defaults.set(defaults.integer(forKey: generationKey), forKey: key + ".gen")
         defaults.set(defaults.integer(forKey: networkGenerationKey), forKey: key + ".netgen")
+        if firstPathSegment == nil, mode != .unknown {
+            // C4：站级结论（nativeOK/degraded）写下后，同站的段级结论作废——
+            // 段结论是站结论的细化；留着段 browserRequired 会在查找时盖掉
+            // 刚写的站级 degraded，留着段 nativeOK 会让别的端点看不到站级结论。
+            // 站键本身不带 "|" 后缀，清扫只动段键，不会误删刚写的站键。
+            let hostPrefix = prefix + host.lowercased() + "|"
+            for dictKey in defaults.dictionaryRepresentation().keys where dictKey.hasPrefix(hostPrefix) {
+                defaults.removeObject(forKey: dictKey)
+            }
+        }
         if mode != .unknown {
             clearChallengeFailuresLocked(for: host)
         }
@@ -151,14 +161,25 @@ final class CFLearnedModeStore {
         let key = failuresPrefix + host.lowercased()
         let now = Date().timeIntervalSince1970
         let lastAt = defaults.double(forKey: key + ".at")
+        // 版本代/网络代对不上 = 上个版本/旧网的计数，重新开始（Gemini #3：
+        // 旧版/旧网攒的失败次数不该带到新版/新网凑冷却）。
+        // 没写过 .gen/.netgen 的是修 round 之前的旧记录，祖父条款：放行。
+        let genStale = defaults.object(forKey: key + ".gen") != nil
+            && defaults.integer(forKey: key + ".gen") != defaults.integer(forKey: generationKey)
+        let netStale = defaults.object(forKey: key + ".netgen") != nil
+            && defaults.integer(forKey: key + ".netgen") != defaults.integer(forKey: networkGenerationKey)
         let count: Int
         if lastAt > 0 && now - lastAt > Self.challengeStormCooldown {
+            count = 1
+        } else if genStale || netStale {
             count = 1
         } else {
             count = defaults.integer(forKey: key) + 1
         }
         defaults.set(count, forKey: key)
         defaults.set(now, forKey: key + ".at")
+        defaults.set(defaults.integer(forKey: generationKey), forKey: key + ".gen")
+        defaults.set(defaults.integer(forKey: networkGenerationKey), forKey: key + ".netgen")
         return count >= Self.challengeStormThreshold
     }
 
@@ -170,9 +191,16 @@ final class CFLearnedModeStore {
         let count = defaults.integer(forKey: key)
         guard count >= Self.challengeStormThreshold else { return false }
         let at = defaults.double(forKey: key + ".at")
-        if Date().timeIntervalSince1970 - at >= Self.challengeStormCooldown {
+        // 版本代/网络代对不上 = 旧版/旧网的计数，不作数（Gemini #3）。
+        let genStale = defaults.object(forKey: key + ".gen") != nil
+            && defaults.integer(forKey: key + ".gen") != defaults.integer(forKey: generationKey)
+        let netStale = defaults.object(forKey: key + ".netgen") != nil
+            && defaults.integer(forKey: key + ".netgen") != defaults.integer(forKey: networkGenerationKey)
+        if Date().timeIntervalSince1970 - at >= Self.challengeStormCooldown || genStale || netStale {
             defaults.removeObject(forKey: key)
             defaults.removeObject(forKey: key + ".at")
+            defaults.removeObject(forKey: key + ".gen")
+            defaults.removeObject(forKey: key + ".netgen")
             return false
         }
         return true
@@ -187,6 +215,8 @@ final class CFLearnedModeStore {
         let key = failuresPrefix + host.lowercased()
         defaults.removeObject(forKey: key)
         defaults.removeObject(forKey: key + ".at")
+        defaults.removeObject(forKey: key + ".gen")
+        defaults.removeObject(forKey: key + ".netgen")
     }
 
     // MARK: - App 版本失效

@@ -1818,9 +1818,19 @@ final class PlayerViewModel: ObservableObject {
             // 门控：P 通道只认“取流层失败”（播单/分片拉取失败，或分层未知）——
             // 播放器本身失败（.playback）不是墙的问题，不许借 P 通道绕过去；
             // 404/FairPlay/密钥过期在上面已经提前 return 了，到这里的都是
-            // 非 404 的失败。`current` 是实际失败的那个 URL（解流后可能是
+            // 非 404 的失败。
+            // C6：P 通道查的是真正失败的那个 URL——分片失败时失败的是分片/CDN
+            // host，不是播单 host（loader 记了失败 URL；没有、或不是取流层
+            // 失败时退回 current）。`current` 是当前线路 URL（解流后可能是
             // 媒体 host），不是 line.url——按实际被挑战的 host 决策。
-            let pLaneHost = CFSessionCoordinator.shared.shouldPreferWebViewPlayback(urlString: current)
+            let pLaneProbeURL: String
+            if failureStage == .playlistFetch || failureStage == .segmentFetch || failureStage == .keyFetch,
+               let failed = resourceLoader?.lastFailureURL?.absoluteString {
+                pLaneProbeURL = failed
+            } else {
+                pLaneProbeURL = current
+            }
+            let pLaneHost = CFSessionCoordinator.shared.shouldPreferWebViewPlayback(urlString: pLaneProbeURL)
             let pLaneFetchStage = failureStage == nil
                 || failureStage == .playlistFetch || failureStage == .segmentFetch
             if currentEngine == .nativeIntercepted,

@@ -105,19 +105,24 @@ final class WebViewFetchChannel {
     ///   - headers: 请求头（Cookie 不从这里进——通道自己的浏览器仓管 cookie）。
     ///   - body: POST 等的请求体（nil = 无体）。
     ///   - timeout: 总超时（默认 30 秒，含暖机、快路径、WebView 两路）。
+    ///   - skipNativeFastPath: true = 跳过原生快路径，只走 WebView 路
+    ///     （C7：B canary 用——canary 的目的就是区分 N 与 B，快路径通了
+    ///     会把“原生通了”当成“浏览器通了”）。
     func fetch(
         url: URL,
         method: String = "GET",
         headers: [String: String] = [:],
         body: Data? = nil,
-        timeout: TimeInterval = 30
+        timeout: TimeInterval = 30,
+        skipNativeFastPath: Bool = false
     ) async throws -> WebFetchResult {
         guard let host = url.host?.lowercased(), !host.isEmpty,
               url.scheme == "https" || url.scheme == "http" else {
             throw URLError(.badURL)
         }
         return try await channel(for: host).fetch(
-            url: url, method: method.uppercased(), headers: headers, body: body, timeout: timeout
+            url: url, method: method.uppercased(), headers: headers, body: body, timeout: timeout,
+            skipNativeFastPath: skipNativeFastPath
         )
     }
 
@@ -237,7 +242,8 @@ private final class HostChannel {
         method: String,
         headers: [String: String],
         body: Data?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        skipNativeFastPath: Bool = false
     ) async throws -> WebFetchResult {
         // ⑧ 熔断：通道级失败后的冷却窗内直接报，不再烧请求。
         if let until = unavailableUntil, Date() < until {
@@ -248,7 +254,9 @@ private final class HostChannel {
             throw WebFetchError.unavailable(host: host, retryAfter: 0)
         }
         // ⑦ single-flight：同一 GET 合并（POST/带体不合并——体不同结果可能不同）。
-        let key = singleFlightKey(url: url, method: method, headers: headers, body: body)
+        // skipNativeFastPath 也进 key（C7）：canary（跳快路径）不能和普通取页
+        // 合并成一个任务，否则 canary 拿到的可能是快路径的结果。
+        let key = singleFlightKey(url: url, method: method, headers: headers, body: body, skipNativeFastPath: skipNativeFastPath)
         if method == "GET", let existing = inFlight[key] {
             // F8：后来者只记一个等候数，不另起任务；取消时按等候数决定
             // 是否取消共享任务（见 awaitSingleFlight）。
@@ -257,7 +265,7 @@ private final class HostChannel {
         }
         let task = Task { [weak self] () async throws -> WebFetchResult in
             guard let self else { throw CancellationError() }
-            return try await self.runFetch(url: url, method: method, headers: headers, body: body, timeout: timeout)
+            return try await self.runFetch(url: url, method: method, headers: headers, body: body, timeout: timeout, skipNativeFastPath: skipNativeFastPath)
         }
         if method == "GET" {
             let id = UUID()
@@ -315,7 +323,8 @@ private final class HostChannel {
         method: String,
         headers: [String: String],
         body: Data?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        skipNativeFastPath: Bool = false
     ) async throws -> WebFetchResult {
         // ⑦ 抖动：起步 0–300ms 随机，避免多取页同时撞上。
         try await Task.sleep(nanoseconds: UInt64.random(in: 0...UInt64(Self.maxStartJitterMs)) * 1_000_000)
@@ -334,7 +343,7 @@ private final class HostChannel {
         let gen = generation
         do {
             return try await withTimeout(seconds: timeout) {
-                try await self.fetchOnce(url: url, method: method, headers: headers, body: body, timeout: timeout)
+                try await self.fetchOnce(url: url, method: method, headers: headers, body: body, timeout: timeout, skipNativeFastPath: skipNativeFastPath)
             }
         } catch {
             // ⑤ 进程被杀：generation 变了，且是幂等 GET → 自动重放一次。
@@ -342,7 +351,7 @@ private final class HostChannel {
             if generation != gen, method == "GET" {
                 do {
                     return try await withTimeout(seconds: timeout) {
-                        try await self.fetchOnce(url: url, method: method, headers: headers, body: body, timeout: timeout)
+                        try await self.fetchOnce(url: url, method: method, headers: headers, body: body, timeout: timeout, skipNativeFastPath: skipNativeFastPath)
                     }
                 } catch {
                     // ⑧ 重放仍失败 → 通道级失败，60 秒熔断。
@@ -356,18 +365,21 @@ private final class HostChannel {
 
     /// 取一次：先保 clearance → 原生快路径（验过才用）→ WebView 路。
     /// timeout 一路传给页内 fetch（F5：页内 AbortController 的时限）。
+    /// `skipNativeFastPath` 为 true 时跳过原生快路径，只走 WebView 路（C7）。
     private func fetchOnce(
         url: URL,
         method: String,
         headers: [String: String],
         body: Data?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        skipNativeFastPath: Bool = false
     ) async throws -> WebFetchResult {
         // ④ 先保 clearance（新鲜的直接过；过期/没有就暖机——复用 item 17 的逻辑）。
         await ensureClearanceIfNeeded()
         // ② 可选快路径：GET + 有新鲜 clearance → 原生取一次；验过（不是挑战）
         //     才用，任何失败/挑战都静默落到 WebView 路，不抛错。
-        if method == "GET", body == nil {
+        //     canary 不走这条（C7：快路径是原生，快路径通了不能证明浏览器通）。
+        if method == "GET", body == nil, !skipNativeFastPath {
             if let fast = try? await tryNativeFastPath(url: url, headers: headers) {
                 return fast
             }
@@ -459,6 +471,9 @@ private final class HostChannel {
             // 通道被 LRU 淘汰（teardown）→ 轮询立刻停，别对着已拆的
             // WebView 继续 poll 到 deadline。
             if Task.isCancelled || challengeDismissed || isClosed { return false }
+            // C8：切到后台就停——12 秒等待里用户切后台时不能再弹 overlay，
+            // 也不再对着后台的 WebView 轮询（defer 会收掉已亮的 overlay）。
+            if UIApplication.shared.applicationState == .background { return false }
             if await isBlockPage() { return false }
             let hasClearance = await CloudflareWarmup.shared.hasValidClearance(for: host, in: webView)
             if hasClearance, !(await hasChallengeMarkers()) {
@@ -496,9 +511,13 @@ private final class HostChannel {
     /// 提示条不拦截手势（UILabel 默认不接收触摸）；关闭按钮点后本次通关算失败。
     /// 返回是否真的装上了 overlay（keyWindow 为 nil 时装不上，返回 false，
     /// 调用方下轮继续试——别一次失败就永远不再弹）。
+    /// 后台不亮 overlay（C8：轮询里已查前台，这里再守一道——后台 keyWindow
+    /// 可能为 nil，但时序上仍可能拿到窗口，别在后台弹全屏验证）。
     @discardableResult
     private func showChallengeOverlay() -> Bool {
-        guard challengeOverlay == nil, let window = Self.keyWindow() else { return false }
+        guard challengeOverlay == nil,
+              UIApplication.shared.applicationState != .background,
+              let window = Self.keyWindow() else { return false }
         let overlay = UIView(frame: window.bounds)
         overlay.backgroundColor = .systemBackground
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -1138,8 +1157,9 @@ private final class HostChannel {
     }
 
     /// single-flight 的 key（GET 才用）：URL + 方法 + 头 + 体哈希。
-    private func singleFlightKey(url: URL, method: String, headers: [String: String], body: Data?) -> String {
+    private func singleFlightKey(url: URL, method: String, headers: [String: String], body: Data?, skipNativeFastPath: Bool = false) -> String {
         var parts = [method, url.absoluteString]
+        if skipNativeFastPath { parts.append("skipFastPath=1") }
         for key in headers.keys.sorted() {
             parts.append("\(key.lowercased())=\(headers[key] ?? "")")
         }

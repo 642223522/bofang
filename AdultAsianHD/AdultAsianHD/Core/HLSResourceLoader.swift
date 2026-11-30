@@ -197,6 +197,15 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         defer { stateLock.unlock() }
         return _lastFailureStatusCode
     }
+    /// 最近一次失败的请求 URL（C6 修 round 2：供 markFailed 的 P 通道查——
+    /// 分片失败时真正失败的是分片/CDN host，不是播单 host；loader 按线新建，
+    /// 记录只属于当前这条线的加载，不会串到别的线）。
+    private var _lastFailureURL: URL?
+    var lastFailureURL: URL? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastFailureURL
+    }
     /// 播单里见过的 #EXT-X-TARGETDURATION（秒）：seek 容差/看门狗预算的
     /// 分片时长来源 1（最准）。rewritePlaylist 逐行改写时顺带记录；
     /// 变体播单与媒体播单都可能带它，取最后一次见到的值。
@@ -374,7 +383,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 (data, response) = try await fetch(url: originalURL, range: range, tier: fetchTier)
             }
             guard let http = response as? HTTPURLResponse else {
-                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil)
+                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil, url: originalURL)
                 loadingRequest.finishLoading(with: Self.httpError(status: -1))
                 return
             }
@@ -386,14 +395,14 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                     finish(loadingRequest, data: keyData, contentType: "public.data", byteRangeAccessSupported: false, totalLength: keyData.count)
                     return
                 }
-                recordFailure(stage: .keyFetch, statusCode: http.statusCode)
+                recordFailure(stage: .keyFetch, statusCode: http.statusCode, url: originalURL)
                 _ = await onKeyAuthFailed?()
                 loadingRequest.finishLoading(with: Self.keyAuthError(status: http.statusCode))
                 return
             }
             guard (200...299).contains(http.statusCode) else {
                 // 分层记录：播单非 2xx / 密钥非 2xx / 分片非 2xx 各记各的层。
-                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode)
+                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: originalURL)
                 loadingRequest.finishLoading(with: Self.httpError(status: http.statusCode))
                 return
             }
@@ -424,7 +433,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             // .m3u8 地址拉回来的却不是 M3U8 体（挑战页/报错页）：预检失败，
             // 分层记播单层，不要把挑战页当播单喂给 AVPlayer。
             if isPlaylistURL {
-                recordFailure(stage: .playlistFetch, statusCode: http.statusCode)
+                recordFailure(stage: .playlistFetch, statusCode: http.statusCode, url: originalURL)
                 loadingRequest.finishLoading(with: Self.httpError(status: http.statusCode, detail: "播单拉取失败：响应不是 M3U8"))
                 return
             }
@@ -449,7 +458,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             if Task.isCancelled { return }
             // 传输层就失败了（无响应）：记一条状态 nil 的实际账本，终局时分层记 .segmentFetch/.keyFetch。
             appendRequestBook(url: originalURL, statusCode: nil)
-            recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil)
+            recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: nil, url: originalURL)
             loadingRequest.finishLoading(with: error)
         }
     }
@@ -1039,11 +1048,15 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     /// 分层失败记录（供 markFailed 组分层错误上报，账本复用）。
-    private func recordFailure(stage: PlaybackFailureStage, statusCode: Int?) {
+    /// `url` 是本次失败的请求 URL（播单/key/分片各自的实际地址——重定向后
+    /// 的最终落点由调用方传 originalURL，host 不会错；P 通道靠它查真正
+    /// 失败的 host，见 C6）。
+    private func recordFailure(stage: PlaybackFailureStage, statusCode: Int?, url: URL) {
         stateLock.lock()
         defer { stateLock.unlock() }
         _lastFailureStage = stage
         _lastFailureStatusCode = statusCode
+        _lastFailureURL = url
     }
 
     /// 预检记录：只记第一次拉 playlist 的结果（直接用、不丢弃）。

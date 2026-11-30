@@ -21,7 +21,9 @@ import WebKit
 /// - 凭证不跨 host：canary 只发最小头集（钉死的 UA、Accept-Language、
 ///   按 URL 选出的浏览器白名单 cookie），绝不复制原请求的
 ///   Authorization/Cookie/Host/Origin/自定义头；模块 cookie 进浏览器仓
-///   是临时的（fetch 完即删），且白名单名（cf_clearance 等）不许镜像。
+///   是临时的（fetch 完恢复原状——快照既有 cookie 再写回，不删别人的），
+///   且白名单名（cf_clearance 等）不许镜像；镜像段全局串行（可重入门），
+///   两个并发 B 操作不在共享仓里互相盖、互相删。
 /// - 绝不后台弹 UI：B 通道和通关导航只在前台；后台挑战直接抛
 ///   RetryAfterClearance，推迟到前台；后台且 clearance 需重验时也不悄悄走 N。
 /// - 绝不删 cookie：网络代 bump 只把 clearance 标记成未验证，canary 重验；
@@ -146,6 +148,9 @@ final class CFSessionCoordinator: @unchecked Sendable {
     private var foregroundCached: Bool = true
     private var foregroundObservers: [NSObjectProtocol] = []
     private let learned = CFLearnedModeStore.shared
+    /// B 通道镜像段的串行门（C1 修 round 2：两个并发 B 操作共用默认 WK 仓，
+    /// 镜像段不串行会在仓里互相盖 cookie、互相删——见 CFBrowserMirrorGate）。
+    private let mirrorGate = CFBrowserMirrorGate()
     /// 模块 id → 模块声明的 warmupURL（buildHost 时注册；模块没声明就空）。
     private var warmupURLs: [String: String] = [:]
     /// 模块 id → 模块 site 的 host（会话键的顶层站；没声明就按请求 host）。
@@ -214,9 +219,12 @@ final class CFSessionCoordinator: @unchecked Sendable {
         for host in sessions.keys {
             sessions[host]?.verified = false
         }
-        lock.unlock()
-        // 锁外写学习库（学习库有自己的锁；绝不在持协调器锁时拿别的锁）。
+        // 持久化也在同一把锁里做（C2 修 round 2）：锁外写时，两次并发换网
+        // 可能把旧代后写、盖掉新代，学习库读到的网络代就乱了。
+        // 锁顺序固定为协调器锁 → 学习库锁（学习库从不反向拿协调器锁），
+        // 不会死锁。
         learned.setNetworkGeneration(generation)
+        lock.unlock()
     }
 
     private func currentGeneration() -> Int {
@@ -284,6 +292,14 @@ final class CFSessionCoordinator: @unchecked Sendable {
             _ = session(for: host, topLevelSite: topLevelSite)
         }
 
+        // 429 退避期内：GET/HEAD 不再烧任何通道（G1 修 round 2：这段检查
+        // 以前在 browserRequired 分支后面，刚 429 的站直接走 B、不遵守退避，
+        // 持续冲浏览器通道）。POST 不短路，模块现铸的 POST 让它自己决定；
+        // 退避只记 60 秒，见 recordBackoff。
+        if isGETLike, let until = locked({ backoffUntil[host] }), Date() < until {
+            throw CFSessionError.rateLimited(host: host, retryAfter: until.timeIntervalSinceNow)
+        }
+
         // browser_required：直接走 B（前台才行；后台推迟到前台）。
         if mode == .browserRequired {
             return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch)
@@ -295,19 +311,16 @@ final class CFSessionCoordinator: @unchecked Sendable {
             throw CFSessionError.retryAfterClearance(host: host, reason: "后台需重新验证，请到前台重试")
         }
 
-        // 429 退避期内：GET/HEAD 不再烧 N（POST 不短路，模块现铸的
-        // POST 让它自己决定；退避只记 60 秒，见 recordBackoff）。
-        if isGETLike, let until = locked({ backoffUntil[host] }), Date() < until {
-            throw CFSessionError.rateLimited(host: host, retryAfter: until.timeIntervalSinceNow)
-        }
-
         // native_ok 且 clearance 过期/网络代换了：先 canary 重验。
         // 只给 POST 做（GET/HEAD 的原请求自己就是探针，不多发一次）；
         // canary-only：不通关、不弹 UI、不抛——失败只把 verified 置 false，
         // 原请求照常走，真正的挑战来了走下面的反应路径。
         if mode == .nativeOK, isForeground, needsRevalidation(host: host), !isGETLike {
+            // C2：网络代在 await 之前抓——canary 在途换网时，事后读到的
+            // currentGeneration() 是新代，旧网的 canary 结果会被当成新网的。
+            let generationBeforeCanary = currentGeneration()
             if await runProactiveCanary(host: host, nativeFetch: nativeFetch) {
-                markVerified(host: host, mode: .nativeOK, generation: currentGeneration(), firstPathSegment: segment)
+                markVerified(host: host, mode: .nativeOK, generation: generationBeforeCanary, firstPathSegment: segment)
             } else {
                 locked { sessions[host]?.verified = false }
             }
@@ -315,6 +328,8 @@ final class CFSessionCoordinator: @unchecked Sendable {
 
         // N 通道首试（已知模式的 host：浏览器白名单 cookie + 原生 jar 轮换值
         // 拷回请求头——通关成果别只留在浏览器里；UA 也钉死，见 prepareNativeRequest）。
+        // C2：网络代同样在 await 之前抓（同上，首试在途换网不能拿旧网结果背书新网）。
+        let generationBeforeFetch = currentGeneration()
         let firstRequest = await prepareNativeRequest(request, host: host, forceCookies: false)
         let (data, response) = try await nativeFetch(firstRequest)
         let bodyHead = Data(data.prefix(16 * 1024))
@@ -322,7 +337,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
         // N 原路返回 .ok = 原生复用实测通过（nativeOK 的 host）：记 verified，
         // 24 分钟内不再 canary。
         if result == .ok, mode == .nativeOK {
-            markVerified(host: host, mode: .nativeOK, generation: currentGeneration(), firstPathSegment: segment)
+            markVerified(host: host, mode: .nativeOK, generation: generationBeforeFetch, firstPathSegment: segment)
         }
         if case .rateLimited(let retryAfter) = result {
             recordBackoff(host: host, retryAfter: retryAfter)
@@ -413,32 +428,44 @@ final class CFSessionCoordinator: @unchecked Sendable {
         topLevelSite: String?,
         warmupURL: URL?,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
-        allowRevalidate: Bool = true
+        allowRevalidate: Bool = true,
+        mirrorToken: UUID? = nil
     ) async throws -> (Data, URLResponse) {
         guard isForeground else {
             throw CFSessionError.retryAfterClearance(host: host, reason: "后台不走浏览器通道")
         }
         guard let url = request.url else { throw URLError(.badURL) }
+        // C1：镜像段串行化——整个 mirror→fetch→restore 持门，两个并发 B 操作
+        // 不会在共享 WK 仓里互相盖 cookie、互相删。token 由外层调用生成、
+        // 嵌套调用共用（B 里被挑战 → 通关 → 再走 B），同 token 重入不排队；
+        // acquire 抛错 = 没拿到门，不用还。
+        let token = mirrorToken ?? UUID()
+        try await mirrorGate.acquire(token: token)
         // 进浏览器前：把该 URL 能用的 cookie 镜像进浏览器 store（模块给的
-        // cookie 别丢）。镜像是临时的：整个 B 操作完（无论成败）立刻删，
-        // 不留在共享仓里（见 mirrorCookiesIntoBrowser）。
+        // cookie 别丢）。镜像是临时的：整个 B 操作完（无论成败）恢复原状，
+        // 不留在共享仓里（见 mirrorCookiesIntoBrowser / restoreMirroredCookies）。
         let mirrored = await mirrorCookiesIntoBrowser(for: url, request: request)
         do {
             let output = try await executeViaBrowserInner(
                 request: request, host: host, url: url,
                 topLevelSite: topLevelSite, warmupURL: warmupURL,
-                nativeFetch: nativeFetch, allowRevalidate: allowRevalidate
+                nativeFetch: nativeFetch, allowRevalidate: allowRevalidate,
+                mirrorToken: token
             )
-            await removeMirroredCookies(mirrored)
+            await restoreMirroredCookies(mirrored)
+            mirrorGate.release(token: token)
             return output
         } catch {
-            // 镜像的清理不能漏（抛错的路也删）；清理本身不吞原错误。
-            await removeMirroredCookies(mirrored)
+            // 镜像的清理不能漏（抛错的路也恢复）；清理本身不吞原错误。
+            await restoreMirroredCookies(mirrored)
+            mirrorGate.release(token: token)
             throw error
         }
     }
 
     /// B 通道的实际取数（executeViaBrowser 的内层；镜像的生死由外层管）。
+    /// `mirrorToken`：外层持门用的 token，嵌套再走 B 时原样带下去（同 token
+    /// 重入，不排队——见 executeViaBrowser 的 C1 注释）。
     private func executeViaBrowserInner(
         request: URLRequest,
         host: String,
@@ -446,7 +473,8 @@ final class CFSessionCoordinator: @unchecked Sendable {
         topLevelSite: String?,
         warmupURL: URL?,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
-        allowRevalidate: Bool
+        allowRevalidate: Bool,
+        mirrorToken: UUID
     ) async throws -> (Data, URLResponse) {
         let result = try await WebViewFetchChannel.shared.fetch(
             url: url,
@@ -481,7 +509,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
                     if let d, let r { return (d, r) }
                     throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
                 case .browserOnly:
-                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch, allowRevalidate: false)
+                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
                 case .clearedForReissue:
                     throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
                 case .failed:
@@ -576,12 +604,14 @@ final class CFSessionCoordinator: @unchecked Sendable {
     /// 只取消 id 对得上的那一份——别把后来新建的任务误杀了。
     private func revalidationWaiterCancelled(host: String, id: UUID) {
         locked {
+            // C3：先验 id 再动计数——旧任务的迟到取消处理跑到新任务的
+            // 计数上时（A 完成摘登记、B 已建计数 1），无条件减计数会把 B
+            // 的计数清零，B 的真正等候者之后取消就没人处理了。
+            guard revalidations[host]?.id == id else { return }
             guard let count = revalidationWaiters[host] else { return }
             if count <= 1 {
                 revalidationWaiters.removeValue(forKey: host)
-                if revalidations[host]?.id == id {
-                    revalidations[host]?.task.cancel()
-                }
+                revalidations[host]?.task.cancel()
             } else {
                 revalidationWaiters[host] = count - 1
             }
@@ -692,7 +722,9 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 markVerified(host: host, mode: .browserRequired, generation: generation, firstPathSegment: segment)
                 return .browserOnly
             case .challenged, .forbidden:
-                learned.setMode(.degraded, for: host, firstPathSegment: segment)
+                // C4：degraded 是站级结论，按 host 写（段写会让别的端点
+                // 看不到、也让段 browserRequired 盖掉它）。
+                learned.setMode(.degraded, for: host, firstPathSegment: nil)
                 return .failed
             case .failed:
                 return .failed
@@ -702,13 +734,14 @@ final class CFSessionCoordinator: @unchecked Sendable {
             // 模块重发才是真 canary。
             if clearanceFresh {
                 // 刚通关过又被挑战：B canary 探一次。通了就学 browserRequired
-                //（下一轮重发直接走 B）；挑战/封禁记 degraded；传输失败不记。
+                //（下一轮重发直接走 B）；挑战/封禁不记 degraded（G2：这里探的
+                // 是 warmup/首页 GET，不是被挑战的 POST 端点——记 degraded 会
+                // 误降级 GET 还可用的站）；传输失败不记。
                 switch await runBrowserCanary(url: clearTarget) {
                 case .pass:
                     markVerified(host: host, mode: .browserRequired, generation: generation, firstPathSegment: segment)
                     return .browserOnly
                 case .challenged, .forbidden:
-                    learned.setMode(.degraded, for: host, firstPathSegment: segment)
                     return .failed
                 case .failed:
                     return .failed
@@ -755,7 +788,10 @@ final class CFSessionCoordinator: @unchecked Sendable {
     private func runBrowserCanary(url: URL) async -> CanaryResult {
         guard isForeground else { return .failed }
         do {
-            let result = try await WebViewFetchChannel.shared.fetch(url: url, method: "GET", headers: [:], body: nil, timeout: 12)
+            // C7：canary 必须真正走浏览器——fetchOnce 的原生快路径会先试 N，
+            // 快路径通了就直接返回，canary 会把“原生通了”记成 browserRequired。
+            // skipNativeFastPath 让这次 fetch 只走 WebView 路。
+            let result = try await WebViewFetchChannel.shared.fetch(url: url, method: "GET", headers: [:], body: nil, timeout: 12, skipNativeFastPath: true)
             let bClass = ChallengeClassifier.classify(
                 response: HTTPURLResponse(url: url, statusCode: result.status, httpVersion: "HTTP/1.1", headerFields: result.headers),
                 bodyHead: Data(result.data.prefix(16 * 1024)),
@@ -811,9 +847,17 @@ final class CFSessionCoordinator: @unchecked Sendable {
     /// 时抓的网络代：与当前代对不上就不记（旧网络代的重验不许给新代背书——
     /// 网络切了，旧代的 canary/通关不能证明新网能用）。
     private func markVerified(host: String, mode: CFLearnedMode, generation: Int, firstPathSegment: String? = nil) {
-        guard generation == currentGeneration() else { return }
-        learned.setMode(mode, for: host, firstPathSegment: firstPathSegment)
+        // 作用域（C4）：只有 browserRequired 按 host + 首段记；nativeOK 和
+        // degraded 是站级结论，按 host 写（段写会让别的端点看不到 nativeOK，
+        // needsRevalidation 只查 host 键；段 degraded 也盖不住整站）。
+        // 段级旧条目由 setMode 在写站级结论时一并清掉。
+        let segmentForWrite: String? = (mode == .browserRequired) ? firstPathSegment : nil
+        // 检查 + 提交必须相对 noteNetworkChange 原子（C2）：守卫在锁外时，
+        // 旧代重验通过守卫后、写学习模式前换网，会把旧网结论写成新网的。
+        // 锁顺序固定为协调器锁 → 学习库锁（学习库从不反向拿协调器锁）。
         locked {
+            guard generation == networkGeneration else { return }
+            learned.setMode(mode, for: host, firstPathSegment: segmentForWrite)
             sessions[host]?.lastClearanceAt = Date()
             sessions[host]?.verified = true
             sessions[host]?.verifiedGeneration = generation
@@ -868,31 +912,40 @@ final class CFSessionCoordinator: @unchecked Sendable {
         guard forceCookies || mode != .unknown || hasClearance else { return request }
         var copy = request
         copy.setValue(NetConstants.iPhoneUserAgent, forHTTPHeaderField: "User-Agent")
-        // 三路合并（同名只留一份，绝不压扁丢作用域）：
+        // 三路合并（按记录合，不压扁丢作用域——C5）：
         //   ① 模块头（调用方自己的，优先）；② 原生 jar（按 URL 过滤过作用域，
         //   含原生 Set-Cookie 轮换的新值）；③ 浏览器白名单（通关刚拿到的）。
-        //   白名单名（cf_clearance/__cf_bm/cf_chl_*）jar 和浏览器各有一份时
-        //   比新鲜度（expiresDate 晚的赢；有一方没过期时间时浏览器赢——
+        //   同名不同作用域（domain/path 不同）是不同的 cookie，都适用时都要发；
+        //   冲突只在同名同作用域时按新鲜度取舍（白名单名 jar 和浏览器各有一份时
+        //   比新鲜度：expiresDate 晚的赢；有一方没过期时间时浏览器赢——
         //   它是通关现铸的）。
         let moduleCookies = parseCookieHeader(request.value(forHTTPHeaderField: "Cookie"))
         let jarCookies = DiagnosticHTTPClient.shared.nativeCookies(for: url)
         let browserCookies = await browserAllowlistedCookies(for: url)
-        var merged: [String: String] = [:]
-        for (name, value) in moduleCookies { merged[name] = value }
+        var records: [HTTPCookie] = browserCookies
         for cookie in jarCookies {
-            if merged[cookie.name] != nil { continue }
-            if Self.isAllowlistedCookieName(cookie.name),
-               let browser = browserCookies.first(where: { $0.name == cookie.name }),
-               Self.isFresherCookie(browser, than: cookie) {
-                continue // 浏览器那份更新鲜，下面第③步会并进来
+            if let idx = records.firstIndex(where: { Self.isSameCookieScope($0, cookie) }) {
+                // 同名同作用域：浏览器那份更新鲜才留它，否则 jar 的赢。
+                if Self.isAllowlistedCookieName(cookie.name),
+                   Self.isFresherCookie(records[idx], than: cookie) {
+                    continue
+                }
+                records[idx] = cookie
+            } else {
+                records.append(cookie)
             }
-            merged[cookie.name] = cookie.value
         }
-        for cookie in browserCookies where merged[cookie.name] == nil {
-            merged[cookie.name] = cookie.value
-        }
-        if !merged.isEmpty {
-            copy.setValue(merged.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        // 模块头按名优先：同名记录不管作用域一律去掉，以模块头的值为准。
+        let moduleNames = Set(moduleCookies.keys)
+        records.removeAll { moduleNames.contains($0.name) }
+        // 拼头：模块头在前；记录按路径长短排序（RFC 6265 §5.4：长路径在前），
+        // 同名多作用域的都发。
+        var pairs: [String] = moduleCookies.map { "\($0.key)=\($0.value)" }
+        pairs += records
+            .sorted { $0.path.count > $1.path.count }
+            .map { "\($0.name)=\($0.value)" }
+        if !pairs.isEmpty {
+            copy.setValue(pairs.joined(separator: "; "), forHTTPHeaderField: "Cookie")
         }
         return copy
     }
@@ -947,29 +1000,72 @@ final class CFSessionCoordinator: @unchecked Sendable {
         return false
     }
 
+    /// 两条 cookie 记录是不是同一身份（同名 + 同域 + 同路径）：
+    /// 域前导 "." 不计（".example.com" 与 "example.com" 同域）。
+    /// 同名不同身份是不同的 cookie，合并时不能互相覆盖（C5）。
+    private static func isSameCookieScope(_ a: HTTPCookie, _ b: HTTPCookie) -> Bool {
+        guard a.name == b.name, a.path == b.path else { return false }
+        let da = a.domain.lowercased()
+        let db = b.domain.lowercased()
+        let ba = da.hasPrefix(".") ? String(da.dropFirst()) : da
+        let bb = db.hasPrefix(".") ? String(db.dropFirst()) : db
+        return ba == bb
+    }
+
+    /// cookie 身份键：名 + 域 + 路径（快照/恢复时认身份，不认值）。
+    private static func cookieIdentity(_ cookie: HTTPCookie) -> String {
+        let domain = cookie.domain.lowercased()
+        let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+        return cookie.name + "\u{0}" + bare + "\u{0}" + cookie.path
+    }
+
+    /// 一次镜像操作的记录（C1 修 round 2）：实际写进仓的 cookie +
+    /// 镜像前同身份已有的 cookie——setCookie 会覆盖同身份的既有 cookie，
+    /// 完事只删不恢复会把别人先有的会话 cookie 永久抹掉，所以快照下来恢复。
+    private struct MirroredCookieBatch {
+        var mirrored: [HTTPCookie] = []
+        var preexisting: [HTTPCookie] = []
+    }
+
     /// 进浏览器前：把该 URL 能用的 cookie 镜像进浏览器仓（让浏览器 fetch
-    /// 能带上模块的 session）。镜像是临时的：fetch 完立刻删，不留在共享仓里。
+    /// 能带上模块的 session）。镜像是临时的：fetch 完恢复原状，不留在共享仓里。
     /// 作用域按真实数据走：① 原生 jar 的 HTTPCookie 自带 domain/path/Secure，
     /// 原样进仓；② 模块头里自带、jar 里没有的（模块写死的 session），没有
     /// 作用域元数据，只能按请求 URL 现拼——domain=host、path=请求路径所在
     /// 目录、Secure 随 scheme（不再像以前那样一律 path "/"）。
+    /// 优先级与 prepareNativeRequest 一致：模块头 > 原生 jar（C1：以前这里
+    /// jar 同名就压制模块头，与“模块头优先”自相矛盾）。
     /// 白名单名（cf_clearance/__cf_bm/cf_chl_*）不镜像：浏览器仓里的 clearance
     /// 是权威，模块头里 stale 的那份不许覆盖好的。
-    /// 返回镜像的 cookie 列表，调用方在 fetch 完后调 removeMirroredCookies 删掉。
-    private func mirrorCookiesIntoBrowser(for url: URL, request: URLRequest) async -> [HTTPCookie] {
+    /// 返回镜像批次，调用方在 fetch 完后调 restoreMirroredCookies 恢复。
+    private func mirrorCookiesIntoBrowser(for url: URL, request: URLRequest) async -> MirroredCookieBatch {
         let store = WKWebsiteDataStore.default().httpCookieStore
-        var mirrored: [HTTPCookie] = []
-        let jarCookies = DiagnosticHTTPClient.shared.nativeCookies(for: url)
-        for cookie in jarCookies where !Self.isAllowlistedCookieName(cookie.name) {
-            await store.setCookie(cookie)
-            mirrored.append(cookie)
+        // 先快照：同身份已有的 cookie 记下来，完事恢复（C1）。
+        let before = await store.allCookies()
+        var preexistingByIdentity: [String: HTTPCookie] = [:]
+        for cookie in before {
+            preexistingByIdentity[Self.cookieIdentity(cookie)] = cookie
         }
-        let jarNames = Set(jarCookies.map { $0.name })
+        var batch = MirroredCookieBatch()
+        func notePreexisting(_ cookie: HTTPCookie) {
+            let id = Self.cookieIdentity(cookie)
+            if batch.preexisting.first(where: { Self.cookieIdentity($0) == id }) == nil,
+               let old = preexistingByIdentity[id] {
+                batch.preexisting.append(old)
+            }
+        }
         let headerCookies = parseCookieHeader(request.value(forHTTPHeaderField: "Cookie"))
-        guard let host = url.host, !host.isEmpty else { return mirrored }
+        let headerNames = Set(headerCookies.keys)
+        let jarCookies = DiagnosticHTTPClient.shared.nativeCookies(for: url)
+        for cookie in jarCookies
+        where !Self.isAllowlistedCookieName(cookie.name) && !headerNames.contains(cookie.name) {
+            notePreexisting(cookie)
+            await store.setCookie(cookie)
+            batch.mirrored.append(cookie)
+        }
+        guard let host = url.host, !host.isEmpty else { return batch }
         let dirPath = Self.cookieDirectoryPath(for: url)
-        for (name, value) in headerCookies
-        where !jarNames.contains(name) && !Self.isAllowlistedCookieName(name) {
+        for (name, value) in headerCookies where !Self.isAllowlistedCookieName(name) {
             var props: [HTTPCookiePropertyKey: Any] = [
                 .name: name,
                 .value: value,
@@ -980,17 +1076,23 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 props[.secure] = true
             }
             guard let cookie = HTTPCookie(properties: props) else { continue }
+            notePreexisting(cookie)
             await store.setCookie(cookie)
-            mirrored.append(cookie)
+            batch.mirrored.append(cookie)
         }
-        return mirrored
+        return batch
     }
 
-    private func removeMirroredCookies(_ cookies: [HTTPCookie]) async {
-        guard !cookies.isEmpty else { return }
+    /// 恢复镜像：删掉本次写进的，再把镜像前已有的逐个写回（C1）。
+    /// 只删本次镜像过的身份——没动过的 cookie 一概不碰。
+    private func restoreMirroredCookies(_ batch: MirroredCookieBatch) async {
+        guard !batch.mirrored.isEmpty else { return }
         let store = WKWebsiteDataStore.default().httpCookieStore
-        for cookie in cookies {
+        for cookie in batch.mirrored {
             await store.deleteCookie(cookie)
+        }
+        for cookie in batch.preexisting {
+            await store.setCookie(cookie)
         }
     }
 
@@ -1045,5 +1147,87 @@ final class CFSessionCoordinator: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return body()
+    }
+}
+
+/// B 通道镜像 cookie 的可重入异步串行门（C1 修 round 2）。
+/// 两个并发 B 操作共用默认 WK 仓：先镜像的会被后镜像的同名 cookie 盖掉、
+/// 清理时互相删——整个 mirror→fetch→restore 段必须串行。
+/// 同一逻辑操作内允许重入（B 里被挑战 → 通关 → 再走 B 是嵌套调用）：
+/// 外层调用生成一个 token 带下去，重入时 token 对得上直接进，不排队。
+/// 等待可取消：取消的等候者从队列摘掉并被唤醒（resume false），不留僵尸；
+/// 转交后才发现已取消的，把门还回去再按取消退出，别把门卡死。
+private final class CFBrowserMirrorGate {
+    private let lock = NSLock()
+    private var holder: UUID?
+    private var depth = 0
+    private var waiters: [(token: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    /// 取门（可取消）。同一 token 重入时直接进。
+    func acquire(token: UUID) async throws {
+        while true {
+            lock.lock()
+            if holder == nil {
+                holder = token
+                depth = 1
+                lock.unlock()
+                return
+            }
+            if holder == token {
+                depth += 1
+                lock.unlock()
+                return
+            }
+            // 排队等门：挂起后由 release 转交（resume true）或取消摘掉（resume false）。
+            let handedOver = await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled {
+                        // 进来时已经取消了：不等门，直接唤醒自己为 false。
+                        lock.unlock()
+                        cont.resume(returning: false)
+                    } else {
+                        waiters.append((token: token, continuation: cont))
+                        lock.unlock()
+                    }
+                }
+            } onCancel: {
+                lock.lock()
+                if let idx = waiters.firstIndex(where: { $0.token == token }) {
+                    let waiter = waiters.remove(at: idx)
+                    lock.unlock()
+                    waiter.continuation.resume(returning: false)
+                } else {
+                    lock.unlock()
+                }
+            }
+            if handedOver {
+                // 转交后才发现已取消：把门还回去再按取消退出，别把门卡死。
+                if Task.isCancelled {
+                    release(token: token)
+                    throw CancellationError()
+                }
+                return
+            }
+            // 被取消摘掉：按取消退出（不循环重试——取消不是瞬时状态）。
+            try Task.checkCancellation()
+        }
+    }
+
+    /// 还门。depth 归零时转交给队首等候者（holder 先改成它的 token 再唤醒，
+    /// 避免第三者插队）。
+    func release(token: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard holder == token else { return }
+        depth -= 1
+        guard depth == 0 else { return }
+        if let next = waiters.first {
+            waiters.removeFirst()
+            holder = next.token
+            depth = 1
+            next.continuation.resume(returning: true)
+        } else {
+            holder = nil
+        }
     }
 }
