@@ -274,6 +274,7 @@ final class CustomPlayerController: ObservableObject {
         hideTask?.cancel()
         stallKickTask?.cancel()
         noProgressWatchdogTask?.cancel()
+        neverReadyWatchdogTask?.cancel()
         capLiftTask?.cancel()
         seekWatchdogWorkItem?.cancel()
         for observer in seekLifecycleObservers {
@@ -435,6 +436,7 @@ final class CustomPlayerController: ObservableObject {
         stallKickTask?.cancel()
         stallKickTask = nil
         stopNoProgressWatchdog()
+        stopNeverReadyWatchdog()
         capLiftTask?.cancel()
         capLiftTask = nil
         if !preserveSeekRecovery {
@@ -516,6 +518,8 @@ final class CustomPlayerController: ObservableObject {
         currentItem = item
         // item 7④：新项建好就起无进展看门狗（旧项的已在 replaceItem 开头停掉）。
         startNoProgressWatchdog()
+        // MP4 修复 H4：同款起 never-ready 看门狗（item 迟迟不到 ready 时判死）。
+        startNeverReadyWatchdog()
         // 就绪后 play：自动播真正可靠的触发点。旧播放器只在 replace 后调一次 play()，
         // item 还没就绪时那次 play() 会丢，时间就停在 0:00:00 不走——这里就绪后再补一次。
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
@@ -552,6 +556,10 @@ final class CustomPlayerController: ObservableObject {
         case .readyToPlay:
             updateDuration(item)
             updateBuffered(item)
+            // MP4 修复 H6：item 已 ready、等首帧（只在起播阶段推）。
+            if viewModel.status == .loading {
+                viewModel.loadingStage = .waitingFirstFrame
+            }
             // 同片切线恢复进度 或 Stage 2 seek 卡死恢复：走统一的安全精确 seek；
             // 新片/新一集（resumeAt == nil）恒从 0:00 起播，不做自动续播。
             if let resumeAt = pendingResumeAt {
@@ -705,6 +713,11 @@ final class CustomPlayerController: ObservableObject {
     /// 换项/停播/deinit 时停。
     private var noProgressWatchdogTask: Task<Void, Never>?
 
+    /// MP4 修复 H4：起播从未 ready 看门狗——never-ready 的 item 没有失败、
+    /// 没有切线、无限等 0:00（stallKick 与 20 秒无进展看门狗都要求 item
+    /// ready）。replaceItem（建新项）时起，换项/停播/deinit 时停。
+    private var neverReadyWatchdogTask: Task<Void, Never>?
+
     private func startNoProgressWatchdog() {
         stopNoProgressWatchdog()
         noProgressWatchdogTask = Task { [weak self] in
@@ -776,6 +789,128 @@ final class CustomPlayerController: ObservableObject {
         noProgressWatchdogTask = nil
     }
 
+    /// MP4 修复 H4：起播从未 ready 看门狗（1 秒一 tick）。
+    /// 门：shouldPlay、前台、当前 item、同一代际、不在 seek/拖动/等替换中、
+    /// item.status == .unknown。信号：拦截线的 loader 起源字节
+    /// （originBytesReceived，只记推进启动工作的 2xx 字节）或 bufferedEnd
+    /// 增长（HLS 分片 AVPlayer 直接拉、不过 loader，靠缓冲末端看进展）；
+    /// accessLog 排除（403 重试也会让它涨）。
+    /// 数：空闲 15 秒（> 12 秒 fetch 超时 + 3 秒余量）；绝对上限
+    /// min(90, 45 + 剩余 moov 字节 / EWMA 吞吐 × 2)，45 秒是无吞吐
+    /// 样本时的底；上限不追在最后有用字节后 3 秒内（解析宽限）；
+    /// 吞吐只在字节开始流动后才参与 pacing（零字节时不给上限加分）。
+    /// 第二阶段：readyToPlay 后 20 秒仍无首帧（timeControlStatus 没进
+    /// .playing 且 currentTime ≤ 0.5）也判死。判死时先 cancelAllPending，
+    /// 再走 markFailed(stage:.segmentFetch)，同一 URL 只报一次。
+    private func startNeverReadyWatchdog() {
+        stopNeverReadyWatchdog()
+        neverReadyWatchdogTask = Task { [weak self] in
+            guard let item = self?.currentItem, let generation = self?.viewModel.playGeneration else { return }
+            let startedAt = Date()
+            var lastUsefulByteAt = Date()
+            var readySince: Date?
+            var lastOriginBytes: Int64 = self?.activeResourceLoader?.originBytesReceived ?? 0
+            var lastBuffered: Double = self?.bufferedEnd ?? 0
+            // EWMA 吞吐（字节/秒）：0.7/0.3；只在字节流动后才有样本。
+            var ewmaBytesPerSecond: Double?
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { break }
+                // F32 同款：切后台停表（后台时间不计入；基线刷新，回来重计）。
+                if UIApplication.shared.applicationState != .active {
+                    lastUsefulByteAt = Date()
+                    readySince = nil
+                    lastOriginBytes = self.activeResourceLoader?.originBytesReceived ?? 0
+                    lastBuffered = self.bufferedEnd
+                    continue
+                }
+                // 门：用户还想播、当前 item、同一代际、不在 seek/拖动/等替换中。
+                guard self.shouldPlay,
+                      !self.isScrubbing,
+                      !self.isSeekingInFlight,
+                      self.seekPhase != .waitingForReplacement,
+                      self.player.currentItem === item,
+                      item === self.currentItem,
+                      self.viewModel.playGeneration == generation else { break }
+                let now = Date()
+                // 进展信号：拦截线看 loader 起源字节；缓冲末端增长也算进展
+                //（HLS 分片不过 loader）。两者都没动才算静默。
+                let originBytes = self.activeResourceLoader?.originBytesReceived ?? 0
+                var progressed = false
+                if originBytes > lastOriginBytes {
+                    let delta = Double(originBytes - lastOriginBytes)
+                    let elapsed = max(1, now.timeIntervalSince(lastUsefulByteAt))
+                    let sample = delta / elapsed
+                    ewmaBytesPerSecond = ewmaBytesPerSecond.map { $0 * 0.7 + sample * 0.3 } ?? sample
+                    progressed = true
+                }
+                if self.bufferedEnd > lastBuffered + 0.05 {
+                    progressed = true
+                }
+                if progressed { lastUsefulByteAt = now }
+                lastOriginBytes = originBytes
+                lastBuffered = self.bufferedEnd
+                // Phase 2：已 ready 但 20 秒无首帧（没进 .playing 且时间没走）。
+                if item.status == .readyToPlay {
+                    if readySince == nil { readySince = now }
+                    if self.player.timeControlStatus == .playing || self.player.currentTime().seconds > 0.5 {
+                        break
+                    }
+                    if let since = readySince, now.timeIntervalSince(since) >= 20 {
+                        self.failNeverReady(item: item, reason: "起播已就绪但 20 秒没有首帧")
+                        break
+                    }
+                    continue
+                }
+                guard item.status == .unknown else { break }
+                // 空闲 15 秒判死。
+                if now.timeIntervalSince(lastUsefulByteAt) >= 15 {
+                    self.failNeverReady(item: item, reason: "起播长时间没有进展（15 秒无数据）")
+                    break
+                }
+                // 绝对上限：45 秒 + 剩余 moov 字节 / EWMA 吞吐 × 2，封顶 90 秒；
+                // 45 秒是无吞吐样本时的底；解析宽限：上限不追在最后有用字节后 3 秒内。
+                let remaining = self.activeResourceLoader.flatMap { loader -> Int? in
+                    guard let url = self.lastURL else { return nil }
+                    return loader.remainingMoovBytes(for: url)
+                }
+                var ceiling: TimeInterval = 45
+                if let remaining, let throughput = ewmaBytesPerSecond, throughput > 0 {
+                    ceiling = min(90, 45 + Double(remaining) / throughput * 2)
+                }
+                let elapsed = now.timeIntervalSince(startedAt)
+                if elapsed >= ceiling, now.timeIntervalSince(lastUsefulByteAt) >= 3 {
+                    self.failNeverReady(item: item, reason: "起播长时间没有进展（超过起播上限）")
+                    break
+                }
+            }
+        }
+    }
+
+    private func stopNeverReadyWatchdog() {
+        neverReadyWatchdogTask?.cancel()
+        neverReadyWatchdogTask = nil
+    }
+
+    /// MP4 修复 H4：never-ready 看门狗判死——先取消 loader 的全部在途任务
+    ///（旧请求的晚到回调不能再写回新线），再走 markFailed(stage:.segmentFetch)
+    /// 复用现有失败路径（切线/重铸/终端都由 ViewModel 定）。同一 URL 只报一次
+    ///（didMarkFailedURL 护栏，与 handleItemFailure 同款）；burned 状态码
+    /// 由 markFailed 的 H5 分支从 loader 账本读（ownHttpStatusCode 传
+    /// loader 的失败快照状态——403 时 H5 才能开重铸）。
+    private func failNeverReady(item: AVPlayerItem, reason: String) {
+        guard item === currentItem else { return }
+        guard let url = lastURL, didMarkFailedURL != url else { return }
+        didMarkFailedURL = url
+        activeResourceLoader?.cancelAllPending()
+        let ownCode = activeResourceLoader?.failureSnapshot(for: url)?.statusCode
+        viewModel.markFailed(
+            reason, stage: .segmentFetch,
+            httpStatusCode: ownCode, ownHttpStatusCode: ownCode,
+            failedURL: url
+        )
+    }
+
     /// 起播码率封顶的放开：连续播满 12 秒才放开（800Kbps + 720p → 不限），
     /// 中间一旦暂停/等缓冲就取消重计；每个新 item 重新封顶、重新计时。
     /// 放开只是撤掉“起播求稳”的上限，画质仍由 AVPlayer 按带宽自适应。
@@ -835,6 +970,17 @@ final class CustomPlayerController: ObservableObject {
                 accessLogSampleCount = 0
                 sampleAccessLog(item)
                 sampleSeekProgress(item)
+            }
+        }
+        // MP4 修复 H6：起播阶段进度推送（DetailView 的状态文案用）——
+        // 只在 viewModel.status == .loading 时推，只在值变了才写（免得
+        // 每 0.25 秒都触发 SwiftUI 刷新）；总长从 loader 的缓存总长取。
+        if viewModel.status == .loading, let loader = activeResourceLoader, let url = lastURL {
+            let bytes = loader.originBytesReceived
+            if bytes > 0 && (viewModel.loadingProgressBytes != bytes || viewModel.loadingStage != .fetching) {
+                viewModel.loadingProgressBytes = bytes
+                viewModel.loadingStage = .fetching
+                viewModel.loadingProgressTotalBytes = loader.cachedTotalLength(for: url)
             }
         }
     }

@@ -127,7 +127,9 @@ struct DetailView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 } else if playerVM.status == .loading {
-                    Text("正在解析播放线路…")
+                    // MP4 修复 H6：阶段文案（解析线路 / 取播放信息带真实字节进度 / 等首帧），
+                    // 不再是固定的“正在解析播放线路…”。
+                    Text(playerVM.loadingStatusText)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
