@@ -502,7 +502,8 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 let outcome = try await revalidateShared(
                     host: host, topLevelSite: topLevelSite, warmupURL: warmupURL,
                     originalRequest: request,
-                    mayReplayNatively: isGETLike || bHeaderConfirmed, nativeFetch: nativeFetch
+                    mayReplayNatively: isGETLike || bHeaderConfirmed,
+                    mirrorToken: mirrorToken, nativeFetch: nativeFetch
                 )
                 switch outcome {
                 case .nativeOK(let d, let r):
@@ -549,6 +550,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
         warmupURL: URL?,
         originalRequest: URLRequest,
         mayReplayNatively: Bool,
+        mirrorToken: UUID? = nil,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)
     ) async throws -> CFRevalidationOutcome {
         // 重验开始时抓网络代，全程带下去（旧代的重验不许给新代背书）。
@@ -564,6 +566,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
                     host: host, topLevelSite: topLevelSite, warmupURL: warmupURL,
                     originalRequest: originalRequest,
                     mayReplayNatively: mayReplayNatively, generation: generation,
+                    mirrorToken: mirrorToken,
                     nativeFetch: nativeFetch
                 )
             }
@@ -641,6 +644,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
         originalRequest: URLRequest,
         mayReplayNatively: Bool,
         generation: Int,
+        mirrorToken: UUID? = nil,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)
     ) async throws -> CFRevalidationOutcome {
         _ = session(for: host, topLevelSite: topLevelSite)
@@ -717,7 +721,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 return .failed
             }
             // N 不通 → B canary（同一个 URL）。
-            switch await runBrowserCanary(url: originalURL) {
+            switch await runBrowserCanary(url: originalURL, mirrorToken: mirrorToken) {
             case .pass:
                 markVerified(host: host, mode: .browserRequired, generation: generation, firstPathSegment: segment)
                 return .browserOnly
@@ -737,7 +741,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 //（下一轮重发直接走 B）；挑战/封禁不记 degraded（G2：这里探的
                 // 是 warmup/首页 GET，不是被挑战的 POST 端点——记 degraded 会
                 // 误降级 GET 还可用的站）；传输失败不记。
-                switch await runBrowserCanary(url: clearTarget) {
+                switch await runBrowserCanary(url: clearTarget, mirrorToken: mirrorToken) {
                 case .pass:
                     markVerified(host: host, mode: .browserRequired, generation: generation, firstPathSegment: segment)
                     return .browserOnly
@@ -785,8 +789,21 @@ final class CFSessionCoordinator: @unchecked Sendable {
     /// 传输失败都算 failed（什么都不存——网络断了不是墙的问题）。
     /// 注意：以前这里“不是挑战就算通”，403 的 host 也会被记成
     /// browserRequired——现在只有 .ok 才 pass。
-    private func runBrowserCanary(url: URL) async -> CanaryResult {
+    private func runBrowserCanary(url: URL, mirrorToken: UUID? = nil) async -> CanaryResult {
         guard isForeground else { return .failed }
+        // C9：canary 也要持镜像门——它直接调 WebViewFetchChannel，共享 WK 仓
+        // 里可能正躺着别的 B 操作的临时镜像 cookie；不持门，canary 会吃到
+        // 别人的 session，把“借了别人 cookie 才通”记成 browserRequired。
+        // 嵌套进 B 操作时沿用外层的 token（同 token 重入，不排队、不死锁）；
+        // 外面没持门时现领一个新 token。拿不到门（被取消）算 canary 失败，
+        // 不记 mode——revalidateShared 随后按取消退出。
+        let token = mirrorToken ?? UUID()
+        do {
+            try await mirrorGate.acquire(token: token)
+        } catch {
+            return .failed
+        }
+        defer { mirrorGate.release(token: token) }
         do {
             // C7：canary 必须真正走浏览器——fetchOnce 的原生快路径会先试 N，
             // 快路径通了就直接返回，canary 会把“原生通了”记成 browserRequired。
