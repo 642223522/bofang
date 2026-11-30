@@ -840,8 +840,23 @@ final class CustomPlayerController: ObservableObject {
                 let now = Date()
                 // F14：先量本 tick 间隔；后台分支也刷新 lastTickAt，
                 // 回来后不把后台时间算进上限。
-                let tickDelta = now.timeIntervalSince(lastTickAt)
+                // F24：任务被挂起后回来（间隔远大于 1 秒 tick）——后台时间不计入：
+                // 基线刷新到 now（否则 stale 的 lastUsefulByteAt 会立刻触发
+                // 15 秒空闲误杀，Phase 2 窗口也会从旧 readySince 起算），
+                // tickDelta 按 1 秒算（否则 activeElapsed 一次加进整个后台时长，
+                // 回前台即撞上限）。正常 tick 约 1 秒，2 秒是挂起的判定线。
+                let rawTickDelta = now.timeIntervalSince(lastTickAt)
                 lastTickAt = now
+                let tickDelta: TimeInterval
+                if rawTickDelta > 2 {
+                    lastUsefulByteAt = now
+                    readySince = nil
+                    lastOriginBytes = self.activeResourceLoader?.originBytesReceived ?? 0
+                    lastBuffered = self.bufferedEnd
+                    tickDelta = 1
+                } else {
+                    tickDelta = rawTickDelta
+                }
                 // F32 同款：切后台停表（后台时间不计入；基线刷新，回来重计）。
                 if UIApplication.shared.applicationState != .active {
                     lastUsefulByteAt = now
@@ -891,11 +906,14 @@ final class CustomPlayerController: ObservableObject {
                 if item.status == .readyToPlay {
                     if readySince == nil { readySince = now }
                     // F2 Phase 2：首帧以画面为准——playerLayer.isReadyForDisplay 为 true
-                    // 即已出首帧；无视频轨的纯音频才退回“在播或时间走了”兜底。
+                    // 即已出首帧。F22：层还没挂上（nil）是“不知道有没有首帧”，
+                    // 不是“没有首帧”——退回旧代理（在播或时间走了），不误杀；
+                    // 只有层已挂上且 isReadyForDisplay == false 才判无首帧。
+                    // 无视频轨的纯音频也走旧代理。
                     let hasVideo = item.tracks.contains { $0.assetTrack?.mediaType == .video }
                     let hasFirstFrame: Bool
-                    if hasVideo {
-                        hasFirstFrame = self.playerLayer?.isReadyForDisplay == true
+                    if hasVideo, let layer = self.playerLayer {
+                        hasFirstFrame = layer.isReadyForDisplay
                     } else {
                         hasFirstFrame = self.player.timeControlStatus == .playing || self.player.currentTime().seconds > 0.5
                     }
