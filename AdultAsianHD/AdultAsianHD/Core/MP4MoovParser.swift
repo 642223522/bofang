@@ -10,10 +10,17 @@ enum MP4MoovParser {
     /// head: 文件头一段字节（至少含 ftyp + moov 头；通常取前 64KB）。
     /// moov 可能超出 head（大 moov）：只要 box 头在头里、尺寸合法就返回
     /// 完整范围，调用方按需 Range 取完整 moov。
-    /// 返回 nil = 头里没找到 moov（moov 在文件尾、或头不够长、
+    /// MP4 修复 H1：moov 在文件尾时也返回——walk 到头尾时，若最后见到的
+    /// box 是有限尺寸 mdat 且 fileLength 已知，返回 mdatEnd..<fileLength
+    /// 作尾部候选 range（调用方取回后按 moov 自身声明的尺寸截断，见
+    /// trimmedMoovBox）。size==0 的 mdat 仍回 nil（伸到 EOF，后面不可能有 moov）。
+    /// 返回 nil = 头里没找到 moov（moov 在文件尾但 fileLength 未知、或头不够长、
     /// 或 box 尺寸异常）——调用方只留头，不阻塞起播。
     static func moovRange(in head: Data, fileLength: Int? = nil) -> Range<Int>? {
         var offset = 0
+        // 最后见到的有限 mdat 的末尾（walk 到头尾时 moov 就从这里开始，
+        // 若中间又见到别的 box 就清掉——moov 只可能紧跟最后一个 mdat）。
+        var lastMdatEnd: Int?
         while offset + 8 <= head.count {
             var size = Int(u32(head, at: offset) ?? 0)
             let type = boxType(head, at: offset)
@@ -41,7 +48,53 @@ enum MP4MoovParser {
             guard size >= headerSize else { return nil }
             let next = offset.addingReportingOverflow(size)
             guard !next.overflow else { return nil }
+            // MP4 修复 H1：只记最后一个 mdat 的末尾（其后若还有别的 box，
+            // moov 就不在 mdat 后面了，清掉）。
+            lastMdatEnd = (type == "mdat") ? next.partialValue : nil
             offset = next.partialValue
+        }
+        // MP4 修复 H1：walk 到头尾、最后是有限 mdat——moov 在文件尾。
+        if let end = lastMdatEnd, let fileLength, end < fileLength {
+            return end..<fileLength
+        }
+        return nil
+    }
+
+    /// 尾部候选 range 的 moov 本体截断（MP4 修复 H1：尾部候选
+    /// mdatEnd..<fileLength 可能含 moov 后的尾部 box）：读前 4 字节 size，
+    /// 类型是 moov 且尺寸合法（≥8 且 ≤ data.count）时只留前 size 字节；
+    /// 否则原样返回（调用方再解析，失败即无 moov 信息）。
+    static func trimmedMoovBox(_ data: Data) -> Data {
+        guard data.count >= 8,
+              boxType(data, at: 0) == "moov",
+              let size = u32(data, at: 0),
+              size >= 8, Int(size) <= data.count else { return data }
+        return data.subdata(in: 0..<Int(size))
+    }
+
+    /// 尾部后缀里的 moov box 定位（MP4 修复 H1 回退：head walk 推不出
+    /// range 时用——mdat size==0 / 多 mdat / fMP4 / 非法边界）。
+    /// suffix: 文件尾一段字节；suffixStart: 它在文件里的起始偏移；
+    /// fileLength: 文件总长。扫 "moov" box 头（前 4 字节 size 须合法且
+    /// box 落在文件内），返回 moov 的文件范围；找不到返回 nil。
+    /// 误报可能（"moov" 四字节恰好出现在媒体数据里）：尺寸校验挡掉大
+    /// 多数，剩下的由调用方的 stbl 解析挡（解析失败即无 moov 信息）。
+    static func moovRangeFromTailSuffix(_ suffix: Data, suffixStart: Int, fileLength: Int) -> Range<Int>? {
+        guard suffix.count >= 8, suffixStart >= 0, fileLength > suffixStart else { return nil }
+        // "moov" 类型字段至少从偏移 4 起（前面 4 字节是 box 尺寸）。
+        var q = 4
+        while q + 4 <= suffix.count {
+            if boxType(suffix, at: q - 4) == "moov",
+               let size = u32(suffix, at: q - 4),
+               size >= 8 {
+                let (boxStart, startOverflow) = suffixStart.addingReportingOverflow(q - 4)
+                guard !startOverflow else { return nil }
+                let (end, endOverflow) = boxStart.addingReportingOverflow(Int(size))
+                if !endOverflow, end <= fileLength, end > boxStart {
+                    return boxStart..<end
+                }
+            }
+            q += 1
         }
         return nil
     }

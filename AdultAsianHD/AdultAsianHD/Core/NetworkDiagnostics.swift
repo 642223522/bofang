@@ -958,13 +958,21 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
     /// URLSession（残留 socket 一次重试）→ 传输兜底 / -1002 守卫救援。
     /// tier（item 12）：响应体上限档位，默认 .moduleText；cookieScope
     ///（item 10）：调用方模块 id，DoH 侧按该 scope 播种/写仓，nil = 不沾仓。
+    /// followRedirects（MP4 修复 H0）：false 时重定向原样返回 3xx + Location，
+    /// 不发跟随请求（模块铸签请求用）。
+    /// singleShot（MP4 修复 H0）：true 时恰好一次真实 HTTP 请求——跳过
+    /// Branch 1/2（DoH/传输路径各有自己的重试/故障转移语义，会把一次
+    /// 请求变成多次），Branch 3 里也不做残留 socket 重试、-1002 救援、
+    /// 传输兜底。预算 URL（签名里带 limit=）用它；普通请求不用。
     func data(
         for rawRequest: URLRequest,
         source: String,
         preservedHeaders: [String: String] = [:],
         timeout: TimeInterval? = nil,
         tier: ResponseSizeTier = .moduleText,
-        cookieScope: String? = nil
+        cookieScope: String? = nil,
+        followRedirects: Bool = true,
+        singleShot: Bool = false
     ) async throws -> (Data, URLResponse) {
         // item 12：.download 档只允许 stream() 用——整文件进缓冲路，
         // 内存先爆。debug 下直接断言，release 下按 .segment 兜底。
@@ -1017,7 +1025,10 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         // 1. 强制 host（已知 URLSession 不可靠）与熔断 host：代理感知 NWConnection。
         // PAC-only 时 NWConnection 执行不了 JS PAC，回落系统 URLSession。
         // 只对 https（DoH 客户端只做 https；http 请求直接走 URLSession）。
+        // MP4 修复 H0：singleShot 时跳过本分支——传输路径的故障转移会把
+        // 一次请求变成多次，预算 URL 不走这里。
         if !hasStreamBody,
+           !singleShot,
            url.scheme?.lowercased() == "https",
            isForcedTransportHost(url.host) || isBreakerTripped(host: url.host) {
             if !proxy.isPACOnly {
@@ -1039,7 +1050,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                         proxy: proxy,
                         preserveResponseStarted: true,
                         cookieScope: cookieScope,
-                        maxBytes: effectiveTier.cap
+                        maxBytes: effectiveTier.cap,
+                        followRedirects: followRedirects
                     )
                 } catch let failure as DoHResponseStartedFailure {
                     // R5-4e：已收到响应头后 body 失败——直接抛原错，不清闸、
@@ -1066,7 +1078,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         //（远程解析本来就是干净的），走 URLSession。
         //（系统 DNS 给的是被污染的 Facebook IP，TCP 黑洞 12 秒。）
         // R5-12/R6-6：Branch 1 已试过传输（triedTransport）时不再重复试。
+        // MP4 修复 H0：singleShot 时跳过本分支（同 Branch 1 的理由）。
         if !hasStreamBody,
+           !singleShot,
            !triedTransport,
            proxy == .none,
            url.scheme?.lowercased() == "https",
@@ -1081,7 +1095,7 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
             let prefRevision = DoHFallbackClient.shared.doHPreferenceSnapshot(for: url.host)
             triedTransport = true
             do {
-                return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: max(0, deadline.timeIntervalSinceNow), preserveResponseStarted: true, cookieScope: cookieScope, maxBytes: effectiveTier.cap)
+                return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: max(0, deadline.timeIntervalSinceNow), preserveResponseStarted: true, cookieScope: cookieScope, maxBytes: effectiveTier.cap, followRedirects: followRedirects)
             } catch let failure as DoHResponseStartedFailure {
                 throw failure.underlying
             } catch {
@@ -1101,7 +1115,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         while true {
             let delegate = PerRequestDelegate(
                 originURL: request.url,
-                preservedHeaders: preservedHeaders
+                preservedHeaders: preservedHeaders,
+                followRedirects: followRedirects
             )
             // 剩余预算从绝对 deadline 算（不再 max(3, ...) 垫底——deadline
             // 到了就是到了，0 秒超时直接报，不再多拖 3 秒）。
@@ -1188,6 +1203,10 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 // item 12：超限错直接抛——不重试、不兜底、不跳闸（响应体本身
                 // 有问题，换路也一样超；熔断器也不该为它跳）。
                 if error is ResponseTooLargeError { throw error }
+                // MP4 修复 H0：单发请求（预算 URL 用）——一次 URLSession 任务
+                // 失败即抛原错，不做残留 socket 重试、-1002 救援、传输兜底
+                //（每条都是一个新真实 HTTP 请求，会烧预算）。
+                if singleShot { throw error }
                 // F11：剩余预算守门——<= 0.2s 时直接重抛原错，不重试、不 fallback、
                 // 不写假 DoH 事件、不跳闸（-1002 救援与 TTFB 保护在它之前判，
                 // 它们不依赖预算；下面的重试/fallback 路径共用这一道门）。
@@ -1218,7 +1237,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                         timeout: max(0, remainingNow),
                         proxy: currentProxy,
                         cookieScope: cookieScope,
-                        maxBytes: effectiveTier.cap
+                        maxBytes: effectiveTier.cap,
+                        followRedirects: followRedirects
                     )
                 }
                 // F2：响应已开始（收到过任何一跳响应头）后再失败：不再回退到 DoH
@@ -1259,7 +1279,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                             timeout: max(0, deadline.timeIntervalSinceNow),
                             proxy: currentProxy,
                             cookieScope: cookieScope,
-                            maxBytes: effectiveTier.cap
+                            maxBytes: effectiveTier.cap,
+                            followRedirects: followRedirects
                         )
                     }
                     throw error
@@ -1575,13 +1596,15 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         proxy: ActiveSystemProxy,
         preserveResponseStarted: Bool = false,
         cookieScope: String? = nil,
-        maxBytes: Int? = nil
+        maxBytes: Int? = nil,
+        /// MP4 修复 H0：false 时重定向原样返回，不跟随（透传给 DoH 客户端）。
+        followRedirects: Bool = true
     ) async throws -> (Data, URLResponse) {
         switch proxy {
         case .none:
-            return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes)
+            return try await performViaDoH(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes, followRedirects: followRedirects)
         case .http, .socks5:
-            return try await performViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes)
+            return try await performViaProxy(request: request, source: source, preservedHeaders: preservedHeaders, timeout: timeout, proxy: proxy, preserveResponseStarted: preserveResponseStarted, cookieScope: cookieScope, maxBytes: maxBytes, followRedirects: followRedirects)
         case .pacOnly:
             throw URLError(.unsupportedURL)
         }
@@ -1600,7 +1623,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         timeout: TimeInterval,
         preserveResponseStarted: Bool = false,
         cookieScope: String? = nil,
-        maxBytes: Int? = nil
+        maxBytes: Int? = nil,
+        /// MP4 修复 H0：false 时重定向原样返回，不跟随（透传给 DoH 客户端）。
+        followRedirects: Bool = true
     ) async throws -> (Data, URLResponse) {
         let started = Date()
         let networkClassAtStart = PlaybackLedger.networkClass
@@ -1613,7 +1638,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 preservedHeaders: preservedHeaders,
                 timeout: timeout,
                 cookieScope: cookieScope,
-                maxBytes: maxBytes
+                maxBytes: maxBytes,
+                followRedirects: followRedirects
             )
             // item 12 事后兜底（DoH 路已在 driveConnection 里流中强制，
             // 这里是第二道——maxBytes 忘传时也不让超限体漏出去）。
@@ -1654,7 +1680,9 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         proxy: ActiveSystemProxy,
         preserveResponseStarted: Bool = false,
         cookieScope: String? = nil,
-        maxBytes: Int? = nil
+        maxBytes: Int? = nil,
+        /// MP4 修复 H0：false 时重定向原样返回，不跟随（透传给 DoH 客户端）。
+        followRedirects: Bool = true
     ) async throws -> (Data, URLResponse) {
         let started = Date()
         do {
@@ -1664,7 +1692,8 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
                 timeout: timeout,
                 viaProxy: proxy,
                 cookieScope: cookieScope,
-                maxBytes: maxBytes
+                maxBytes: maxBytes,
+                followRedirects: followRedirects
             )
             // item 12 事后兜底（同 performViaDoH）。
             if let maxBytes, data.count > maxBytes {
@@ -1803,15 +1832,19 @@ private final class URLSessionRaceBox: @unchecked Sendable {
 private final class PerRequestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let originURL: URL?
     private let preservedHeaders: [String: String]
+    /// MP4 修复 H0：false 时重定向不跟随——willPerformHTTPRedirection 里
+    /// completionHandler(nil)，3xx 响应原样交回调用方。
+    private let followRedirects: Bool
     private let lock = NSLock()
     private var metrics: URLSessionTaskMetrics?
     // 注意：不要加 URLSessionDataDelegate 做 TTFB 标记——completion-handler
     // 任务的数据回调（didReceive）由内部 delegate 接管，不会走到 task.delegate，
     // 标记永远置不了位；TTFB 只靠 metrics 的 responseStartDate（见 F2）。
 
-    init(originURL: URL?, preservedHeaders: [String: String]) {
+    init(originURL: URL?, preservedHeaders: [String: String], followRedirects: Bool = true) {
         self.originURL = originURL
         self.preservedHeaders = preservedHeaders
+        self.followRedirects = followRedirects
     }
 
     func takeMetrics() -> URLSessionTaskMetrics? {
@@ -1856,6 +1889,12 @@ private final class PerRequestDelegate: NSObject, URLSessionTaskDelegate, @unche
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        // MP4 修复 H0：不跟随——直接交回 3xx 响应，调用方读 Location，
+        // 不发跟随请求（签名 URL 的预算就靠这一次省下来）。
+        guard followRedirects else {
+            completionHandler(nil)
+            return
+        }
         // 拒非 http(s) 重定向目标：直接交回 3xx 响应，别让 CFNetwork 对
         // javascript:/file:///intent: 之类报 -1002。
         guard let targetURL = request.url,

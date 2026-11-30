@@ -366,6 +366,13 @@ enum PlayerStatus: Equatable {
     case failed(String)
 }
 
+/// MP4 修复 H6：起播阶段（DetailView 的“正在解析播放线路…”改成阶段文案）。
+enum LoadingStage: Equatable {
+    case resolving          // 正在解析播放线路（模块 loadResource / 线路路由）
+    case fetching           // 正在取播放信息（loader 取头/moov 中，带真实字节进度）
+    case waitingFirstFrame  // 播放信息已取到、item 已 ready，等首帧
+}
+
 /// 只管 URL 与线路状态；AVPlayer 本身由 Views 层的自定义播放器
 /// （CustomPlayerView：AVPlayerLayer + 自绘底条，不用 AVPlayerViewController），
 /// 嵌入页由 WebViewPlayer.swift（页内播）+ EmbedStreamExtractor.swift（解流）负责，
@@ -390,6 +397,32 @@ final class PlayerViewModel: ObservableObject {
     private(set) var resourceLoader: HLSResourceLoader?
     @Published var status: PlayerStatus = .idle
     @Published var failureReason: String?
+    /// MP4 修复 H6：起播阶段与进度（DetailView 的状态文案用）。
+    @Published var loadingStage: LoadingStage = .resolving
+    @Published var loadingProgressBytes: Int64 = 0
+    @Published var loadingProgressTotalBytes: Int64?
+    /// MP4 修复 H6：DetailView 的状态文案（阶段 + 真实字节进度；无假百分比）。
+    var loadingStatusText: String {
+        switch loadingStage {
+        case .resolving:
+            return "正在解析播放线路…"
+        case .fetching:
+            let received = formatMB(loadingProgressBytes)
+            if let total = loadingProgressTotalBytes, total > 0 {
+                return "正在取播放信息（\(received) / \(formatMB(total))）"
+            }
+            return "正在取播放信息（已收到 \(received)）"
+        case .waitingFirstFrame:
+            return "正在等首帧…"
+        }
+    }
+    /// MB 格式化（一位小数；< 1MB 显示 KB）。
+    private func formatMB(_ bytes: Int64) -> String {
+        if bytes < 1024 * 1024 {
+            return String(format: "%.0f KB", Double(bytes) / 1024)
+        }
+        return String(format: "%.1f MB", Double(bytes) / 1024 / 1024)
+    }
     /// 正在用页内 WebView 播的嵌入页地址（非 nil 时 DetailView 显示 WebView 播放器，不显示 AVPlayer）。
     @Published var webViewURL: URL?
     /// 嵌页线自带的 referer（item 8：playEmbedLine 进入时记；只在 webViewURL 非空时有效，
@@ -1114,6 +1147,9 @@ final class PlayerViewModel: ObservableObject {
         if resolvedEngine == .nativeIntercepted {
             resourceLoader = makeResourceLoader(for: line)
             releaseProxy()
+            // MP4 修复 H2：预热首帧预取——在建 item 前就让 loader 去取头/
+            // moov/首关键帧，与线路解析衔接；失败静默，不阻塞起播。
+            resourceLoader?.warm(url: url)
         } else if resolvedEngine == .proxy {
             resourceLoader = nil
             startProxy(for: line)
@@ -1137,6 +1173,10 @@ final class PlayerViewModel: ObservableObject {
         }
         currentEngine = resolvedEngine
         status = .loading
+        // MP4 修复 H6：新线起播，阶段与进度归零。
+        loadingStage = .resolving
+        loadingProgressBytes = 0
+        loadingProgressTotalBytes = nil
         failureReason = nil
         return true
     }
@@ -1789,6 +1829,37 @@ final class PlayerViewModel: ObservableObject {
                     generation: generation, reason: reason,
                     stage: failureStage, statusCode: failureStatusCode,
                     resumeSeconds: recastCandidateSeconds
+                ) }
+                return
+            }
+            // MP4 修复 H5：起播阶段烧完预算的 403/401 也重铸一次。播中分支
+            // 要求 status == .playing，起播阶段的 403 永远到不了重铸——
+            // VJAV 单线烧完预算后直接终端“没有可用的播放线路”，而现铸能救。
+            // 本分支只在 loader 账本已判烧完（连续 2 次 403，H3 isBurned）时
+            // 开——单次 403（签名过期、节点拒）仍走正常梯子，不乱重铸。
+            // 失败点在 0:00，不续播（resumeSeconds: nil；续播点只接受 >1s）。
+            // 单飞：markFailed 跑在 @MainActor 上；once-set 与 failedURLs 的
+            // 插入都在任何 await 之前同步发生——并发的第二次调用要么被顶部的
+            // failedURLs guard 吞掉，要么被 !recastAttemptedURLs.contains 挡住。
+            if (ownHttpStatusCode == 403 || ownHttpStatusCode == 401),
+               failureStage != .keyFetch,
+               status != .playing,
+               let currentURL,
+               resourceLoader?.isBurned(url: currentURL) == true,
+               let link = currentRecastLink ?? currentItemLink,
+               let host = currentHost,
+               !recastAttemptedURLs.contains(current),
+               !expiredTokenURLs.contains(current) {
+                recastAttemptedURLs.insert(current)
+                failedURLs.insert(current)
+                status = .loading
+                failureReason = nil
+                let generation = playGeneration
+                Task { await attemptNonKeyRecast(
+                    failedURL: current, link: link, host: host,
+                    generation: generation, reason: reason,
+                    stage: failureStage, statusCode: failureStatusCode,
+                    resumeSeconds: nil
                 ) }
                 return
             }

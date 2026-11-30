@@ -63,6 +63,20 @@ final class RangeIntervalCache: @unchecked Sendable {
         return entries[url] != nil
     }
 
+    /// 该 range 里已有多少字节被缓存（区间重叠求和；MP4 修复 H4 看门狗的
+    /// 剩余 moov 字节用）。调用方保证同一 URL 下存的区间互不重叠（预取
+    /// 只存头/moov/首关键帧三段离散区间），否则重叠部分会重复计。
+    func cachedBytes(url: String, range: Range<Int>) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[url] else { return 0 }
+        return entry.intervals.reduce(0) { sum, interval in
+            let lo = max(interval.range.lowerBound, range.lowerBound)
+            let hi = min(interval.range.upperBound, range.upperBound)
+            return sum + max(0, hi - lo)
+        }
+    }
+
     /// 该 URL 的文件总长（nil = 还没学到）。
     func totalLength(for url: String) -> Int? {
         lock.lock()

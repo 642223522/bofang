@@ -315,7 +315,9 @@ final class DoHFallbackClient: @unchecked Sendable {
         timeout: TimeInterval,
         viaProxy: ActiveSystemProxy? = nil,
         cookieScope: String? = nil,
-        maxBytes: Int? = nil
+        maxBytes: Int? = nil,
+        /// MP4 修复 H0：false 时重定向原样返回 3xx + Location，不跟随。
+        followRedirects: Bool = true
     ) async throws -> (data: Data, response: HTTPURLResponse, remoteIP: String) {
         // item 10 策略 A：入口按调用方 scope 播种仓 cookie（加法；请求头里的
         // 显式 Cookie 优先）。播种进“原始请求”本身——redirectRequest 的种子
@@ -476,7 +478,9 @@ final class DoHFallbackClient: @unchecked Sendable {
             Self.applySetCookies(hop.setCookieValues, for: hop.response.url ?? url, jar: &cookieJar, expiredKeys: &expiredKeys, scope: cookieScope)
 
             // 处理 301/302/303/307/308 重定向
-            if let nextReq = Self.redirectRequest(
+            // MP4 修复 H0：不跟随时直接返回本跳的 3xx 响应（调用方读 Location），
+            // 不建下一跳（签名 URL 的预算就靠这一次省下来）。
+            if followRedirects, let nextReq = Self.redirectRequest(
                 after: hop.response,
                 from: currentReq,
                 originURL: originURL,

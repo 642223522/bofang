@@ -1702,6 +1702,7 @@ final class WidgetHost: @unchecked Sendable {
     private static func makeHttpGetPromise(in context: JSContext, urlString: String, options: JSValue?, interceptor: CategoryRequestInterceptor, httpRegistry: HTTPRequestRegistry, nativePromiseConstructor: JSValue?, exceptionBox: ExceptionBox, moduleIDBox: ModuleIDBox) -> JSValue {
         let headers = headers(from: options)
         let timeout = timeoutInterval(from: options)
+        let followRedirects = followRedirects(from: options)
         let effectiveURL = interceptor.rewrittenURL(for: urlString) ?? urlString
         let executor: @convention(block) (JSValue, JSValue) -> Void = { resolve, reject in
             let box = JSCallbackBox(resolve: resolve, reject: reject)
@@ -1725,7 +1726,8 @@ final class WidgetHost: @unchecked Sendable {
                         urlString: effectiveURL,
                         headers: headers,
                         timeout: timeout,
-                        cookieScope: scope
+                        cookieScope: scope,
+                        followRedirects: followRedirects
                     )
                     await MainActor.run {
                         guard let ctx = box.resolve.context else { return }
@@ -1946,6 +1948,18 @@ final class WidgetHost: @unchecked Sendable {
     /// 从 options 提取超时时间（兼容毫秒如 8000 和秒如 8）；未传时默认
     /// WidgetTimeoutBudget.httpDefaultSeconds，让模块在 awaitPromise 窗口内
     /// 至少有余量切到备用镜像域名。默认值/夹值/毫秒分界全在超时一本账里（P1-10）。
+    /// MP4 修复 H0：Widget.http.get 的 followRedirects 选项（默认 true，
+    /// 不传/非 false 都是跟随——旧模块行为不变）。模块传 false 时重定向
+    /// 原样返回 301 + Location，不发跟随请求（VJAV/TokyoMotion 的 get_file/vsrc
+    /// 铸签请求用它：签名 URL 只许 3 次请求，跟随会烧掉预算的第 1 次）。
+    private static func followRedirects(from options: JSValue?) -> Bool {
+        guard let raw = options?.objectForKeyedSubscript("followRedirects"),
+              !raw.isUndefined, !raw.isNull else {
+            return true
+        }
+        return raw.toBool()
+    }
+
     private static func timeoutInterval(from options: JSValue?) -> TimeInterval {
         guard let raw = options?.objectForKeyedSubscript("timeout"),
               !raw.isUndefined, !raw.isNull else {
@@ -1975,7 +1989,9 @@ final class WidgetHost: @unchecked Sendable {
         body: Data? = nil,
         headers: [String: String],
         timeout: TimeInterval = 12,
-        cookieScope: String? = nil
+        cookieScope: String? = nil,
+        /// MP4 修复 H0：false 时重定向原样返回 301 + Location，不跟随。
+        followRedirects: Bool = true
     ) async throws -> (status: Int, data: Any, responseHeaders: [String: String], rawData: Data, finalURL: String) {
         guard let url = URL(string: urlString) else {
             throw WidgetHostError.callFailed("链接格式不对：\(urlString)")
@@ -2002,7 +2018,8 @@ final class WidgetHost: @unchecked Sendable {
                 source: "widget",
                 preservedHeaders: req.allHTTPHeaderFields ?? [:],
                 timeout: timeout,
-                cookieScope: cookieScope
+                cookieScope: cookieScope,
+                followRedirects: followRedirects
             )
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -2016,14 +2033,17 @@ final class WidgetHost: @unchecked Sendable {
     /// WP /posts 请求走 B 查询（_embed=wp:featuredmedia + _fields 瘦身），
     /// 结构失败时记一笔并一次性回退原查询；挑战直接抛（不重试、不回退——
     /// 挑战跟 B 无关）。非 WP 请求走原 fetchHTTP。
+    /// followRedirects（MP4 修复 H0）：只透传给 fetchHTTP；WP 分支不用它
+    ///（WP 接口不靠 301 铸签，始终跟随）。
     private static func fetchBridgeHTTP(
         urlString: String,
         headers: [String: String],
         timeout: TimeInterval,
-        cookieScope: String? = nil
+        cookieScope: String? = nil,
+        followRedirects: Bool = true
     ) async throws -> (status: Int, data: Any, responseHeaders: [String: String], rawData: Data, finalURL: String) {
         guard let bURL = WPQueryOptimizer.bRewrittenURL(for: urlString) else {
-            return try await fetchHTTP(urlString: urlString, headers: headers, timeout: timeout, cookieScope: cookieScope)
+            return try await fetchHTTP(urlString: urlString, headers: headers, timeout: timeout, cookieScope: cookieScope, followRedirects: followRedirects)
         }
         let host = URL(string: urlString)?.host ?? ""
         var result = try await fetchWPBridgeTuple(urlString: bURL, headers: headers, timeout: timeout, cookieScope: cookieScope)
