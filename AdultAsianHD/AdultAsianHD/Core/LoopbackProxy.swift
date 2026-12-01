@@ -777,11 +777,14 @@ final class LoopbackProxyServer: NSObject {
     /// 重定向时两边一致。Accept-Encoding 写死 identity——DoH 自研栈本来不发
     /// gzip，但 data()/stream() 经 URLSession 分支时会发，写死防透明解压后
     /// 字节数与 Content-Length 对不上、截断流。
+    /// 分片代理的上游头：线级头策略（Referer 修法）——代理收到的 headers
+    /// 就是某条线的头（Referer/Cookie/UA/模块自定义头），上游不管同源
+    /// 还是跨源全量发。分片 host 与首个注册的上游 host 不同是 HLS 常态
+    /// （变体、分片、密钥常在不同 CDN host），按“首个上游同源”剥凭据头
+    /// 会把跨源分片的 Referer 剥掉。线的 Referer 是不可变线上下文。
     private func upstreamHeaders(for upstream: URL) -> [String: String] {
-        let sameOrigin = NetConstants.isSameOrigin(snapshotOriginURL(), upstream)
         var out: [String: String] = [:]
         for (key, value) in headers {
-            if !sameOrigin && NetConstants.isSensitiveHeader(key) { continue }
             out[key] = value
         }
         out["Accept-Encoding"] = "identity"

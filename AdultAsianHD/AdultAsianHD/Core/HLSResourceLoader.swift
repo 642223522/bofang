@@ -39,25 +39,31 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     static let loaderSchemeHTTP = "hlsloader-http"
 
     /// https/http → 自定义 scheme（建 AVURLAsset 用）。
+    /// 只换 scheme 前缀，不走 URLComponents 重序列化——带签名 query
+    /// 的 URL 经 URLComponents 往返可能改写百分号编码/查询参数，
+    /// 上游按签名验就 404。字符串前缀替换保证除 scheme 外一字不动。
     static func loaderURL(for url: URL) -> URL {
-        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        if comps?.scheme == "https" {
-            comps?.scheme = loaderScheme
-        } else if comps?.scheme == "http" {
-            comps?.scheme = loaderSchemeHTTP
+        let s = url.absoluteString
+        if s.hasPrefix("https://") {
+            return URL(string: loaderScheme + "://" + s.dropFirst("https://".count)) ?? url
         }
-        return comps?.url ?? url
+        if s.hasPrefix("http://") {
+            return URL(string: loaderSchemeHTTP + "://" + s.dropFirst("http://".count)) ?? url
+        }
+        return url
     }
 
     /// 自定义 scheme → 原 https/http（代发请求用）。
+    /// 同上，只换 scheme 前缀，不重序列化。
     static func originalURL(for url: URL) -> URL {
-        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        if comps?.scheme == loaderScheme {
-            comps?.scheme = "https"
-        } else if comps?.scheme == loaderSchemeHTTP {
-            comps?.scheme = "http"
+        let s = url.absoluteString
+        if s.hasPrefix(loaderScheme + "://") {
+            return URL(string: "https://" + s.dropFirst((loaderScheme + "://").count)) ?? url
         }
-        return comps?.url ?? url
+        if s.hasPrefix(loaderSchemeHTTP + "://") {
+            return URL(string: "http://" + s.dropFirst((loaderSchemeHTTP + "://").count)) ?? url
+        }
+        return url
     }
 
     /// 密钥 403/401 且播单重拉+重铸都失败后，上层触发一次 loadResource 重铸；
@@ -704,13 +710,6 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         }
     }
 
-    /// 与首个入口 URL 同源吗（scheme+host+端口全同）？
-    private func isSameOriginAsEntry(_ url: URL) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return NetConstants.isSameOrigin(originURL, url)
-    }
-
     /// TARGETDURATION 写入（rewritePlaylist 在后台 Task 跑，CustomPlayerView
     /// 在主线程读）：统一走 stateLock（P1-8；与 recordFailure /
     /// setFairPlayFlag 同款）。
@@ -950,6 +949,15 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // 到别的 host 时，失败的 host 是落点，不是起点（P 通道
                 // 探 host 用它）。但 map 的 key 是被问地址（R10-1：查
                 // 找与清理都按被问地址，见 recordFailure）。
+                // Referer 修法·诊断：播单/key/分片非 2xx 时记一笔（只记
+                // 有无 Referer、不记值），下次真机复现 404 能直接区分
+                // 是 master 还是变体、是缓存命中还是实取、Referer 到底
+                // 发没发——别再靠猜。
+#if DEBUG
+                let refererPresent = allHeaders.contains { $0.key.lowercased() == "referer" }
+                let isVariantPlaylist = isPlaylistURL && currentPlaylistURL() != nil
+                print("[HLSResourceLoader] non-2xx url=\(originalURL.absoluteString) status=\(http.statusCode) finalURL=\(http.url?.absoluteString ?? "-") refererPresent=\(refererPresent) cacheHit=\(servedFromPlaylistCache) isVariant=\(isVariantPlaylist)")
+#endif
                 recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
                 failLoading(loadingRequest, error: Self.httpError(status: http.statusCode))
                 return
@@ -972,7 +980,25 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // 一次性 token 铁律）。
                 await computeHostSplitDecisions(for: text, baseURL: finalURL)
                 await ensureSegmentProxyIfNeeded()
+                // 原文先入缓存再过门控：门控失败时重试能复用原文，不重拉
+                // （一次性 token 经不起第二次拉取）；重建时也靠它。
                 playlistCache?.store(text: text, finalURL: finalURL, for: originalURL.absoluteString)
+                // Referer 修法·硬门控：这条线要凭据头（needsProxyHeaders）
+                // 且有 host 判代理时，分片代理没就绪就直接失败——绝不
+                // 改写出一段直连分片 URL 交给 AVPlayer（直连不带 Referer，
+                // 上游 403/404，之前就是这么静默坏掉的）。可控失败比
+                // 静默坏播单好：上层切线/梯子能接手，账本也记得到。
+                let proxyGate = stateLock.withLock {
+                    (needsProxy: hostSplitDecisions.values.contains(true), ready: segmentProxyReady)
+                }
+                if needsProxyHeaders, proxyGate.needsProxy, !proxyGate.ready {
+#if DEBUG
+                    print("[HLSResourceLoader] proxy not ready for header-required line, failing playlist url=\(originalURL.absoluteString)")
+#endif
+                    recordFailure(stage: .playlistFetch, statusCode: nil, url: originalURL)
+                    failLoading(loadingRequest, error: NSError(domain: "HLSResourceLoader", code: -2, userInfo: [NSLocalizedDescriptionKey: "分片代理未就绪（需要 Referer 的线路不能直连）"]))
+                    return
+                }
                 // R8-2：播单 2xx 拉回来了——该 URL 的旧失败条目是陈旧的，
                 // 清掉；但缓存命中（合成 200）不算新证据，不清（见上）。
                 // R10-1：记录按被问地址记，清 originalURL（finalURL 是
@@ -1091,16 +1117,16 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
         request.timeoutInterval = 12
-        // P1-9：记首个入口 URL 为 origin；跨源子请求（含第三方 CDN 分片/
-        // 密钥/变体）跳过凭据头。过滤后的表同时传给 preservedHeaders——
-        // 重定向时委托会按它补头，传全量表会在重定向跳步里把刚滤掉的
-        // 凭据头又补回去（DoHFallbackClient.redirectRequest / PerRequestDelegate
-        // 只在同源跳步才补敏感头，但锚点是本次请求 URL，不是入口 URL）。
+        // 线级头策略（Referer 修法）：线的头（Referer/Cookie/UA/模块
+        // 自定义头）是模块为这条线声明的，播单链上的全部 host（master、
+        // 变体、密钥、分片）都是这条线的配送链——不管同源还是跨源，
+        // 全量发。不再按“首个入口 URL 同源”过滤凭据头：变体/密钥换
+        // host 是 HLS 常态，按入口同源剥 Referer 会直接把跨源变体/
+        // 密钥的头剥掉。线的 Referer 是不可变线上下文，不因播单
+        // 换 host 而改。重定向时的头补回仍由 PerRequestDelegate
+        // 按 preservedHeaders 处理（见 DiagnosticHTTPClient）。
         setOriginURLIfNeeded(url)
-        let sameOrigin = isSameOriginAsEntry(url)
-        let sentHeaders: [String: String] = sameOrigin
-            ? allHeaders
-            : allHeaders.filter { !NetConstants.isSensitiveHeader($0.key) }
+        let sentHeaders: [String: String] = allHeaders
         for (key, value) in sentHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -2016,11 +2042,11 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
         request.timeoutInterval = 12
+        // 线级头策略（Referer 修法）：与 fetchUnscheduled 同款——线的头
+        // 全量发，不按入口同源过滤。MP4 单文件也可能跨源（详情页 host
+        // 与 CDN host 不同），剥 Referer 会直接 403/404。
         setOriginURLIfNeeded(url)
-        let sameOrigin = isSameOriginAsEntry(url)
-        let sentHeaders: [String: String] = sameOrigin
-            ? allHeaders
-            : allHeaders.filter { !NetConstants.isSensitiveHeader($0.key) }
+        let sentHeaders: [String: String] = allHeaders
         for (key, value) in sentHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -2453,7 +2479,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
            let loopback = proxy.loopbackURL(for: absolute, kind: .segment) {
             return loopback
         }
-        if classification == .clean {
+        // Referer 修法·纵深防御：这条线要凭据头时，干净 host 也不直连
+        // （直连不带 Referer）。handle() 的硬门控已保证要头的线改写
+        // 前代理就绪，这里是第二道——万一走到这，仍优先回环 URL。
+        if classification == .clean, !needsProxyHeaders {
             return absolute
         }
         if let proxy, let loopback = proxy.loopbackURL(for: absolute, kind: .segment) {
