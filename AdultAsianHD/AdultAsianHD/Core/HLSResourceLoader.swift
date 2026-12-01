@@ -967,13 +967,35 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // 哪个 host。只记有无 Referer（不记值）、只记落点 host
                 //（不记完整 URL、不记签名），别再靠猜。诊断不走 #if DEBUG，
                 // Release 包也要有，否则真机看不见。
-                let kind = isKey ? "密钥" : (isPlaylistURL ? (currentPlaylistURL() != nil ? "变体播单" : "主播单") : "分片")
-                let refererTag = allHeaders.contains { $0.key.lowercased() == "referer" } ? "Referer 已带" : "Referer 未带"
-                let cacheTag = servedFromPlaylistCache ? "缓存命中" : "缓存未命中"
+                // 主播单/变体播单：不用 currentPlaylistURL() != nil 判断
+                //（那只是“当前播单存在”，重拉主播单会误判成变体）——用
+                // 入口 URL 比对：本 loader 第一次 handle 的 URL 就是入口
+                //（isEntryMediaURL 已在入口处记下），播单 URL 与入口相同
+                // 是主播单、不同是变体；重拉也不变。
+                let isVariantPlaylist = isPlaylistURL && !isEntryMediaURL(originalURL)
+                let kind = isKey ? "密钥" : (isPlaylistURL ? (isVariantPlaylist ? "变体播单" : "主播单") : "分片")
+                // Referer：只看 key 在不在会把空值也算成“已带”——要非空
+                // 才算配置了；措辞用“已配置/未配置”（查的是配置，不是
+                // 线上实际发出的包）。
+                let refererConfigured = allHeaders.contains { $0.key.lowercased() == "referer" && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                let refererTag = refererConfigured ? "Referer 已配置" : "Referer 未配置"
+                // 缓存：servedFromPlaylistCache 只描述播单文本缓存，key/
+                // 分片失败时 false 不是“未命中”——只给播单报命中/未命中，
+                // 其余报“不适用”。
+                let cacheTag: String
+                if isPlaylistURL {
+                    cacheTag = servedFromPlaylistCache ? "缓存命中" : "缓存未命中"
+                } else {
+                    cacheTag = "缓存不适用"
+                }
                 let finalHost = (http.url ?? originalURL).host ?? "—"
                 let diagnosis = "[\(kind) · \(refererTag) · \(cacheTag) · 落点 \(finalHost)]"
 #if DEBUG
-                print("[HLSResourceLoader] non-2xx \(diagnosis) url=\(originalURL.absoluteString) status=\(http.statusCode)")
+                // 调试日志里的 URL 去掉查询串——签名可能在 query 里，别漏进日志。
+                var redactedComponents = URLComponents(url: originalURL, resolvingAgainstBaseURL: false)
+                redactedComponents?.query = nil
+                let redactedURLString = redactedComponents?.url?.absoluteString ?? (originalURL.host ?? "-")
+                print("[HLSResourceLoader] non-2xx \(diagnosis) url=\(redactedURLString) status=\(http.statusCode)")
 #endif
                 recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL, diagnosis: diagnosis)
                 failLoading(loadingRequest, error: Self.httpError(status: http.statusCode))
