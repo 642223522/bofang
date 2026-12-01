@@ -45,10 +45,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     static func loaderURL(for url: URL) -> URL {
         let s = url.absoluteString
         if s.hasPrefix("https://") {
-            return URL(string: loaderScheme + "://" + s.dropFirst("https://".count)) ?? url
+            return URL(string: loaderScheme + "://" + String(s.dropFirst("https://".count))) ?? url
         }
         if s.hasPrefix("http://") {
-            return URL(string: loaderSchemeHTTP + "://" + s.dropFirst("http://".count)) ?? url
+            return URL(string: loaderSchemeHTTP + "://" + String(s.dropFirst("http://".count))) ?? url
         }
         return url
     }
@@ -58,10 +58,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     static func originalURL(for url: URL) -> URL {
         let s = url.absoluteString
         if s.hasPrefix(loaderScheme + "://") {
-            return URL(string: "https://" + s.dropFirst((loaderScheme + "://").count)) ?? url
+            return URL(string: "https://" + String(s.dropFirst((loaderScheme + "://").count))) ?? url
         }
         if s.hasPrefix(loaderSchemeHTTP + "://") {
-            return URL(string: "http://" + s.dropFirst((loaderSchemeHTTP + "://").count)) ?? url
+            return URL(string: "http://" + String(s.dropFirst((loaderSchemeHTTP + "://").count))) ?? url
         }
         return url
     }
@@ -984,14 +984,15 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // （一次性 token 经不起第二次拉取）；重建时也靠它。
                 playlistCache?.store(text: text, finalURL: finalURL, for: originalURL.absoluteString)
                 // Referer 修法·硬门控：这条线要凭据头（needsProxyHeaders）
-                // 且有 host 判代理时，分片代理没就绪就直接失败——绝不
-                // 改写出一段直连分片 URL 交给 AVPlayer（直连不带 Referer，
-                // 上游 403/404，之前就是这么静默坏掉的）。可控失败比
-                // 静默坏播单好：上层切线/梯子能接手，账本也记得到。
-                let proxyGate = stateLock.withLock {
-                    (needsProxy: hostSplitDecisions.values.contains(true), ready: segmentProxyReady)
-                }
-                if needsProxyHeaders, proxyGate.needsProxy, !proxyGate.ready {
+                // 时，分片代理没就绪就直接失败——绝不改写出一段直连分片
+                // URL 交给 AVPlayer（直连不带 Referer，上游 403/404，
+                // 之前就是这么静默坏掉的）。可控失败比静默坏播单好：
+                // 上层切线/梯子能接手，账本也记得到。门控只认
+                // needsProxyHeaders（要头的线全 host 都走代理，与分流
+                // 表无关），不查 hostSplitDecisions——分流表在播单没
+                // 扫出 host 时是空的，查它会把门控漏过去。
+                let proxyReady = stateLock.withLock { segmentProxyReady }
+                if needsProxyHeaders, !proxyReady {
 #if DEBUG
                     print("[HLSResourceLoader] proxy not ready for header-required line, failing playlist url=\(originalURL.absoluteString)")
 #endif
