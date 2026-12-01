@@ -1229,7 +1229,8 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 该 range 对应的步（不会再取）；预取永远不取该 range（如非首关键帧
     /// 的媒体区）；在途没有重叠区间且步未到时继续等；取消；35 秒到。
     /// 35 秒：预算 moov 的放大超时最长 30 秒（见 fetch 超时缩放），
-    /// 非预算分块 moov 每块 ≤1MB/12 秒——35 秒盖住一次完整预取的常见耗时；
+    /// 非预算分块 moov 是 8 秒硬预算 fail-fast（见 fetchMoovChunked）——
+    /// 35 秒盖住一次完整预取的常见耗时；
     /// 预取失败时完成标记会提前放行，不会傻等满 35 秒。
     private func waitForPrefetchCoverage(for url: URL, range: Range<Int>) async {
         let key = url.absoluteString
@@ -1406,27 +1407,111 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         return nil
     }
 
-    /// F2：串行分块取 moov（非预算 URL 用）——每块 ≤1MB，从已收偏移续取；
-    /// 每块取回即存缓存，看门狗每块都能看到进展（originBytesReceived 跳一次）。
-    /// 并行不行——探针已证并行块在该源站上全截断。块内重试由 fetchRangeValidated
-    /// 的 retryOnce 负责（同一块重发一次）；任一块两次都失败即整段失败，
-    /// 预取停（AVPlayer 自己的请求会再试，缓存里已落袋的块不丢）。
+    /// F2-failfast（javbangers moov fail-fast，FIX-SPEC-1201 §6）：
+    /// 非预算 URL 的 moov 分块取回——8 秒硬预算内取不齐即放弃该 MP4 线
+    ///（预取返回 nil，播放器切下一条线；绝不给 45–60 秒恢复预算）。
+    /// 结构：首块 256KB、3 秒死线（快探——首字节 3 秒不来即判死）；
+    /// 剩余按 1MB 分块、每波最多 4 路并发取回；每块不重试
+    ///（retryOnce: false——重试会烧掉 8 秒预算）；每块超时一律取
+    /// 剩余预算（data() 按绝对 deadline 赛跑，超时即 0 字节，不超总账）。
+    /// 任一块失败或死线到 → 取消在途块、返回 nil；已落袋的块留在区间
+    /// 缓存里（handle() 的后续取回能复用，不丢）。
+    /// 与 §6 的出入（见 FIX-SPEC-1201 §6 的实现说明）：
+    /// ①“单块 TTFB 2.5s、空闲 1.5s”未逐项实现——缓冲式 data() 看不到
+    /// 首字节/空闲，只能以总 deadline 约束（8 秒硬预算 + URLSession
+    /// 12 秒字节间空闲定时器）；② 旧注释“并行块在该源站上全截断”是
+    /// 更早的探针结论，后续复测未复现单次大取回截断（MP4 修复诊断
+    /// §205），故按 §6 用最多 4 并发——若机上仍见并行截断，改回串行
+    /// 仍在 8 秒预算内（串行每块超时同样取剩余预算）。
+    /// ③ 预算 URL 不走这里（分块会烧签名预算）——预算 moov 仍单次取回、
+    /// 放大超时（见 prefetchFirstFrame 的 isBudget 分支）。
     /// 返回拼好的完整 moov 数据；失败返回 nil。
     private func fetchMoovChunked(url: URL, range: Range<Int>) async -> Data? {
+        // 空 moov（解析器实际不会给出）直接返回空数据，避免发长度 0 的 Range 请求。
+        guard !range.isEmpty else { return Data() }
+        // 8 秒硬预算：从 moov 取回开始算（头已取完，moov 范围已定位）。
+        let deadline = Date().addingTimeInterval(8)
+        let firstChunkSize = 256 * 1024
         let chunkSize = 1024 * 1024
-        var assembled = Data()
-        assembled.reserveCapacity(range.count)
-        var offset = range.lowerBound
+        let maxConcurrent = 4
+        let key = url.absoluteString
+        // 按块起始偏移拼装（块数据长度均已校验等于块长）。
+        var assembled: [Int: Data] = [:]
+        // ① 首块 256KB、3 秒死线。
+        let firstEnd = min(range.lowerBound + firstChunkSize, range.upperBound)
+        let firstRange = range.lowerBound..<firstEnd
+        if let cached = rangeCache.data(url: key, range: firstRange) {
+            assembled[firstRange.lowerBound] = cached
+        } else {
+            if Task.isCancelled { return nil }
+            let firstTimeout = min(3, max(0.5, deadline.timeIntervalSinceNow))
+            guard firstTimeout > 0.5 else { return nil }
+            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: firstRange.lowerBound, length: firstRange.count), tier: .segment, retryOnce: false, acceptWholeFile: false, timeout: firstTimeout),
+                  http.statusCode == 206, data.count == firstRange.count else { return nil }
+            rangeCache.store(url: key, range: firstRange, data: data)
+            assembled[firstRange.lowerBound] = data
+        }
+        if Task.isCancelled { return nil }
+        // ② 剩余按 1MB 分块、每波最多 4 路并发。
+        var offset = firstEnd
         while offset < range.upperBound {
             if Task.isCancelled { return nil }
-            let end = min(offset + chunkSize, range.upperBound)
-            guard let (data, http) = await fetchRangeValidated(url: url, range: RequestedRange(offset: offset, length: end - offset), tier: .segment, retryOnce: true, acceptWholeFile: false),
-                  http.statusCode == 206, data.count == end - offset else { return nil }
-            rangeCache.store(url: url.absoluteString, range: offset..<end, data: data)
-            assembled.append(data)
-            offset = end
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.5 { return nil }
+            let waveEnd = min(offset + maxConcurrent * chunkSize, range.upperBound)
+            var waveRanges: [Range<Int>] = []
+            var cursor = offset
+            while cursor < waveEnd {
+                let end = min(cursor + chunkSize, waveEnd)
+                let chunkRange = cursor..<end
+                if let cached = rangeCache.data(url: key, range: chunkRange) {
+                    assembled[chunkRange.lowerBound] = cached
+                } else {
+                    waveRanges.append(chunkRange)
+                }
+                cursor = end
+            }
+            if !waveRanges.isEmpty {
+                // 每块超时 = 本波开始时的剩余预算（data() 按绝对 deadline
+                // 赛跑，不会超 8 秒总账）。
+                let chunkTimeout = max(0.5, remaining)
+                let tasks: [Task<(Int, Data?), Never>] = waveRanges.map { chunkRange in
+                    Task<(Int, Data?), Never> { [weak self] in
+                        guard let self else { return (chunkRange.lowerBound, nil) }
+                        guard let (data, http) = await self.fetchRangeValidated(url: url, range: RequestedRange(offset: chunkRange.lowerBound, length: chunkRange.count), tier: .segment, retryOnce: false, acceptWholeFile: false, timeout: chunkTimeout),
+                              http.statusCode == 206, data.count == chunkRange.count else { return (chunkRange.lowerBound, nil) }
+                        return (chunkRange.lowerBound, data)
+                    }
+                }
+                var waveFailed = false
+                for task in tasks {
+                    let (chunkOffset, data) = await task.value
+                    if let data {
+                        rangeCache.store(url: key, range: chunkOffset..<(chunkOffset + data.count), data: data)
+                        assembled[chunkOffset] = data
+                    } else {
+                        waveFailed = true
+                        break
+                    }
+                }
+                if waveFailed {
+                    for task in tasks { task.cancel() }
+                    return nil
+                }
+            }
+            offset = waveEnd
         }
-        return assembled
+        // 按偏移拼回完整 moov。
+        var out = Data()
+        out.reserveCapacity(range.count)
+        var assembleCursor = range.lowerBound
+        while assembleCursor < range.upperBound {
+            guard let data = assembled[assembleCursor] else { return nil }
+            out.append(data)
+            assembleCursor += data.count
+        }
+        guard out.count == range.count else { return nil }
+        return out
     }
 
     private func prefetchFirstFrame(for url: URL) async {
@@ -1483,9 +1568,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             moovData = MP4MoovParser.trimmedMoovBox(data)
             rangeCache.store(url: url.absoluteString, range: moovRange, data: data)
         } else {
-            // F2：非预算 moov 串行分块取（≤1MB/块）——单次 12 秒超时取不完
-            // 3.7MB 尾部 moov（120KB/s 下要 31 秒），分块后每块都落在 12 秒内，
-            // 每块取回即存缓存、看门狗每块都能看到进展。
+            // F2-failfast：非预算 moov 分块取回（FIX-SPEC-1201 §6）——
+            // 首块 256KB/3 秒，剩余 1MB 分块、每波最多 4 路并发，8 秒硬预算
+            // 内取不齐即放弃该线（fetchMoovChunked 返回 nil，预取停）。
             guard let data = await fetchMoovChunked(url: url, range: moovRange) else { return }
             if Task.isCancelled { return }
             moovData = MP4MoovParser.trimmedMoovBox(data)
