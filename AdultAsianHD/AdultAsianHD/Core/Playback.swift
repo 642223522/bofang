@@ -1804,7 +1804,7 @@ final class PlayerViewModel: ObservableObject {
                     routeLine(next)
                     return
                 }
-                let terminalReason = layeredReason(stage: .keyFetch, statusCode: failureStatusCode, fallback: reason)
+                let terminalReason = layeredReason(stage: .keyFetch, statusCode: failureStatusCode, fallback: reason, diagnosis: loaderSnapshot?.diagnosis)
                 finalizeLedgerAttempt(outcome: "密钥过期/一次性 token 失效", playedOK: false)
                 reportTerminalFailure(terminalReason)
                 return
@@ -2033,7 +2033,7 @@ final class PlayerViewModel: ObservableObject {
             reportTerminalFailure(unsupportedReason)
             return
         }
-        let terminalReason = layeredReason(stage: failureStage, statusCode: failureStatusCode, fallback: reason)
+        let terminalReason = layeredReason(stage: failureStage, statusCode: failureStatusCode, fallback: reason, diagnosis: loaderSnapshot?.diagnosis)
         finalizeLedgerAttempt(outcome: terminalReason, playedOK: false)
         if let line = currentLine {
             PlaybackLedger.shared.recordRouteFailure(key: routeMemoryKey(for: line), clearClass: failureStage != nil)
@@ -2042,26 +2042,36 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// 分层错误文案：播单/key/分片 + HTTP 状态码；没分层信息时退回原 reason。
-    private func layeredReason(stage: PlaybackFailureStage?, statusCode: Int?, fallback: String) -> String {
+    /// diagnosis：拦截器快照里带的可见诊断（主播单/变体播单、Referer 已带/未带、
+    /// 缓存命中/未命中、落点 host），有就拼在文案后面、界面红字可见。
+    private func layeredReason(stage: PlaybackFailureStage?, statusCode: Int?, fallback: String, diagnosis: String? = nil) -> String {
+        let base: String
         switch stage {
         case .playlistFetch:
             if let statusCode {
-                return "播单拉取失败（HTTP \(statusCode)）"
+                base = "播单拉取失败（HTTP \(statusCode)）"
+            } else {
+                base = "播单拉取失败"
             }
-            return "播单拉取失败"
         case .keyFetch:
             if let statusCode {
-                return "密钥请求失败（HTTP \(statusCode)，签名可能已过期）"
+                base = "密钥请求失败（HTTP \(statusCode)，签名可能已过期）"
+            } else {
+                base = "密钥请求失败（签名可能已过期）"
             }
-            return "密钥请求失败（签名可能已过期）"
         case .segmentFetch:
             if let statusCode {
-                return "分片拉取失败（HTTP \(statusCode)，分片可能需要请求头）"
+                base = "分片拉取失败（HTTP \(statusCode)，分片可能需要请求头）"
+            } else {
+                base = "分片拉取失败（分片可能需要请求头）"
             }
-            return "分片拉取失败（分片可能需要请求头）"
         case .playback, nil:
-            return fallback
+            base = fallback
         }
+        if let diagnosis {
+            return "\(base) \(diagnosis)"
+        }
+        return base
     }
 
     /// 播放器出首帧后调（Views 层监听 AVPlayerItem status / 开始播放）。
