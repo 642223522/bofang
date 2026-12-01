@@ -1412,9 +1412,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 不带时放行（只靠长度校验），避免个别不回该头的 CDN 被误杀；
     /// 带了但解析不出或不匹配时判失败。
     private static func moovChunkContentRangeIsValid(_ http: HTTPURLResponse, offset: Int, length: Int) -> Bool {
+        guard length > 0, offset >= 0, offset <= Int.max - (length - 1) else { return false }
         guard let value = http.value(forHTTPHeaderField: "Content-Range") else { return true }
         guard let cr = parseContentRange(value) else { return false }
-        return cr.start == offset && cr.end == offset + length - 1
+        let expectedEnd = offset + length - 1
+        guard cr.start == offset && cr.end == expectedEnd else { return false }
+        if let total = cr.total, total <= expectedEnd { return false }
+        return true
     }
 
     /// F2-failfast（javbangers moov fail-fast，FIX-SPEC-1201 §6）：
@@ -1456,8 +1460,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         var didNetworkRequest = false
         // 按块起始偏移拼装（块数据长度均已校验等于块长）。
         var assembled: [Int: Data] = [:]
-        // ① 首块 256KB。
-        let firstEnd = min(range.lowerBound + firstChunkSize, range.upperBound)
+        // ① 首块 256KB（先算剩余长度再加，避免溢出）。
+        let firstLength = min(firstChunkSize, range.upperBound - range.lowerBound)
+        let firstEnd = range.lowerBound + firstLength
         let firstRange = range.lowerBound..<firstEnd
         if let cached = rangeCache.data(url: key, range: firstRange) {
             assembled[firstRange.lowerBound] = cached
@@ -1484,11 +1489,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             if Task.isCancelled { return nil }
             let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
             guard remaining > 0.25 else { return nil }
-            let waveEnd = min(offset + maxConcurrent * chunkSize, range.upperBound)
+            let waveLength = min(maxConcurrent * chunkSize, range.upperBound - offset)
+            let waveEnd = offset + waveLength
             var waveRanges: [Range<Int>] = []
             var cursor = offset
             while cursor < waveEnd {
-                let end = min(cursor + chunkSize, waveEnd)
+                let chunkLength = min(chunkSize, waveEnd - cursor)
+                let end = cursor + chunkLength
                 let chunkRange = cursor..<end
                 if let cached = rangeCache.data(url: key, range: chunkRange) {
                     assembled[chunkRange.lowerBound] = cached
@@ -1498,14 +1505,16 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 cursor = end
             }
             if !waveRanges.isEmpty {
-                // 本波每块的超时：首个网络请求 3 秒快探，其余取本波开始时的剩余预算。
-                var chunkTimeouts: [TimeInterval] = []
-                chunkTimeouts.reserveCapacity(waveRanges.count)
+                // 首个网络请求（全调用里第一个）给 3 秒快探；其余取执行时的剩余预算。
+                // isProbe 按调度顺序定（第一个未发过请求的块），超时在子任务执行时
+                // 按死线现算，避免按波开始快照多给。
+                var waveIsProbe: [Bool] = []
+                waveIsProbe.reserveCapacity(waveRanges.count)
                 for _ in waveRanges {
                     if didNetworkRequest {
-                        chunkTimeouts.append(max(0.25, remaining))
+                        waveIsProbe.append(false)
                     } else {
-                        chunkTimeouts.append(min(3, max(0.25, remaining)))
+                        waveIsProbe.append(true)
                         didNetworkRequest = true
                     }
                 }
@@ -1513,9 +1522,13 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // 一见失败就 cancelAll，已取到的块不丢。
                 let waveOK = await withTaskGroup(of: (Int, Data?).self, returning: Bool.self) { group in
                     for (index, chunkRange) in waveRanges.enumerated() {
-                        let timeout = chunkTimeouts[index]
+                        let isProbe = waveIsProbe[index]
                         group.addTask { [weak self] in
                             guard let self else { return (chunkRange.lowerBound, nil) }
+                            if Task.isCancelled { return (chunkRange.lowerBound, nil) }
+                            let remainingNow = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                            guard remainingNow > 0.25 else { return (chunkRange.lowerBound, nil) }
+                            let timeout: TimeInterval = isProbe ? min(3, max(0.25, remainingNow)) : max(0.25, remainingNow)
                             guard let (data, http) = await self.fetchRangeValidated(url: url, range: RequestedRange(offset: chunkRange.lowerBound, length: chunkRange.count), tier: .segment, retryOnce: false, acceptWholeFile: false, timeout: timeout),
                                   http.statusCode == 206,
                                   data.count == chunkRange.count,
@@ -1543,7 +1556,7 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                     }
                     return true
                 }
-                guard waveOK else { return nil }
+                guard waveOK, !Task.isCancelled else { return nil }
             }
             offset = waveEnd
         }
@@ -1562,6 +1575,9 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             assembleCursor += data.count
         }
         guard out.count == range.count else { return nil }
+        // 组装也可能跨过死线：返回前再查一次死线与取消。
+        guard !Task.isCancelled else { return nil }
+        guard deadlineUptime - ProcessInfo.processInfo.systemUptime > 0 else { return nil }
         return out
     }
 
