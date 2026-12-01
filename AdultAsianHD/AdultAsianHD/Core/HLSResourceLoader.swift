@@ -614,6 +614,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         var statusCode: Int?
         var url: URL?
         var conflicted: Bool = false
+        /// 可见诊断（非 2xx 分支记的：主播单/变体播单、Referer 已带/未带、
+        /// 缓存命中/未命中、重定向落点 host），拼进终局失败文案、界面红字
+        /// 可见；nil = 没记过。只含 host，不含头值、不含完整 URL、不含签名。
+        var diagnosis: String? = nil
     }
     /// 最近一次失败的分层与状态码（供 markFailed 组分层错误上报，账本复用）。
     /// 一次写全、一次读全；下面三个单值属性只是从快照派生（CustomPlayerView
@@ -639,7 +643,15 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     func failureSnapshot(for url: URL) -> PlaybackFailureSnapshot? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _failuresByURL[url.absoluteString]
+        if let hit = _failuresByURL[url.absoluteString] { return hit }
+        // Scheme 容错：记录侧一律用原始 https/http URL 做 key，但调用方
+        // 可能拿拦截器 scheme（hlsloader://）来查；转一次再试。
+        // 精确匹配仍是主路，转不到也不影响。
+        let original = Self.originalURL(for: url)
+        if original.absoluteString != url.absoluteString {
+            return _failuresByURL[original.absoluteString]
+        }
+        return nil
     }
     var lastFailureStage: PlaybackFailureStage? {
         lastFailureSnapshot?.stage
@@ -949,16 +961,21 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 // 到别的 host 时，失败的 host 是落点，不是起点（P 通道
                 // 探 host 用它）。但 map 的 key 是被问地址（R10-1：查
                 // 找与清理都按被问地址，见 recordFailure）。
-                // Referer 修法·诊断：播单/key/分片非 2xx 时记一笔（只记
-                // 有无 Referer、不记值），下次真机复现 404 能直接区分
-                // 是 master 还是变体、是缓存命中还是实取、Referer 到底
-                // 发没发——别再靠猜。
+                // 可见诊断：播单/key/分片非 2xx 时记一笔，拼进终局失败文案、
+                // 界面红字可见——下次真机复现 404 能直接区分是 master 还是
+                // 变体、是缓存命中还是实取、Referer 到底带没带、最后落到
+                // 哪个 host。只记有无 Referer（不记值）、只记落点 host
+                //（不记完整 URL、不记签名），别再靠猜。诊断不走 #if DEBUG，
+                // Release 包也要有，否则真机看不见。
+                let kind = isKey ? "密钥" : (isPlaylistURL ? (currentPlaylistURL() != nil ? "变体播单" : "主播单") : "分片")
+                let refererTag = allHeaders.contains { $0.key.lowercased() == "referer" } ? "Referer 已带" : "Referer 未带"
+                let cacheTag = servedFromPlaylistCache ? "缓存命中" : "缓存未命中"
+                let finalHost = (http.url ?? originalURL).host ?? "—"
+                let diagnosis = "[\(kind) · \(refererTag) · \(cacheTag) · 落点 \(finalHost)]"
 #if DEBUG
-                let refererPresent = allHeaders.contains { $0.key.lowercased() == "referer" }
-                let isVariantPlaylist = isPlaylistURL && currentPlaylistURL() != nil
-                print("[HLSResourceLoader] non-2xx url=\(originalURL.absoluteString) status=\(http.statusCode) finalURL=\(http.url?.absoluteString ?? "-") refererPresent=\(refererPresent) cacheHit=\(servedFromPlaylistCache) isVariant=\(isVariantPlaylist)")
+                print("[HLSResourceLoader] non-2xx \(diagnosis) url=\(originalURL.absoluteString) status=\(http.statusCode)")
 #endif
-                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL)
+                recordFailure(stage: isKey ? .keyFetch : (isPlaylistURL ? .playlistFetch : .segmentFetch), statusCode: http.statusCode, url: http.url ?? originalURL, requestURL: originalURL, diagnosis: diagnosis)
                 failLoading(loadingRequest, error: Self.httpError(status: http.statusCode))
                 return
             }
@@ -2708,10 +2725,10 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// R9-1：handle() 入口先清一次——新 loadingRequest 是新尝试，本次
     /// 尝试的证据从零开始（含缓存命中早返）。R9-2：conflicted 的条目
     /// 码恒为 nil，直到成功加载或驱逐才解开。
-    private func recordFailure(stage: PlaybackFailureStage, statusCode: Int?, url: URL, requestURL: URL? = nil) {
+    private func recordFailure(stage: PlaybackFailureStage, statusCode: Int?, url: URL, requestURL: URL? = nil, diagnosis: String? = nil) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        let snapshot = PlaybackFailureSnapshot(stage: stage, statusCode: statusCode, url: url)
+        let snapshot = PlaybackFailureSnapshot(stage: stage, statusCode: statusCode, url: url, diagnosis: diagnosis)
         _lastFailure = snapshot
         // R10-1：key 是被问地址，不是落点——snapshot.url 仍是落点
         //（P 通道探 host 用它），key 与 url 是两个身份，别混了。
@@ -2744,6 +2761,11 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 }
             } else if let existingCode = existing.statusCode {
                 stored.statusCode = existingCode
+            }
+            // 诊断不丢：新快照没带诊断时沿用旧的（后来的无诊断失败
+            // 不抹掉已记的诊断）；新诊断非空时覆盖旧的。
+            if stored.diagnosis == nil {
+                stored.diagnosis = existing.diagnosis
             }
         }
         _failuresByURL[key] = stored
