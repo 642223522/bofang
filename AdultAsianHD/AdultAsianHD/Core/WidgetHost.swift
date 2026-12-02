@@ -2008,15 +2008,35 @@ final class WidgetHost: @unchecked Sendable {
         // preservedHeaders 取请求自身的头——协调器重放/canary 时可能换了
         // URL/方法/合并了浏览器 cookie，DoH 回退重建请求必须跟当前请求走，
         // 不能拿原请求的 headers。
-        let (raw, response) = try await CFSessionCoordinator.shared.execute(
-            request: request,
-            topLevelSite: CFSessionCoordinator.shared.topLevelSite(forModule: cookieScope),
-            warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope)
-        ) { req in
-            try await DiagnosticHTTPClient.shared.data(
-                for: req,
+        // 404 修法（2026-12-02，两家 AI 收敛）：协调器抛错时不直接把错误丢给
+        // 模块——模块拿不到响应就回空线，视频直接判死刑。回退到 plain 原生取流
+        // （不走协调器），让模块拿到真实响应自己判断；挑战页会被模块的
+        // #EXTM3U 校验拦下，真正的响应则能出线。只回退这一次，不循环。
+        // 429 退避不回退：别违反限流，直接抛给模块。
+        let (raw, response): (Data, URLResponse)
+        do {
+            (raw, response) = try await CFSessionCoordinator.shared.execute(
+                request: request,
+                topLevelSite: CFSessionCoordinator.shared.topLevelSite(forModule: cookieScope),
+                warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope)
+            ) { req in
+                try await DiagnosticHTTPClient.shared.data(
+                    for: req,
+                    source: "widget",
+                    preservedHeaders: req.allHTTPHeaderFields ?? [:],
+                    timeout: timeout,
+                    cookieScope: cookieScope,
+                    followRedirects: followRedirects
+                )
+            }
+        } catch let cfError as CFSessionError {
+            if case .rateLimited = cfError {
+                throw cfError
+            }
+            (raw, response) = try await DiagnosticHTTPClient.shared.data(
+                for: request,
                 source: "widget",
-                preservedHeaders: req.allHTTPHeaderFields ?? [:],
+                preservedHeaders: request.allHTTPHeaderFields ?? [:],
                 timeout: timeout,
                 cookieScope: cookieScope,
                 followRedirects: followRedirects
