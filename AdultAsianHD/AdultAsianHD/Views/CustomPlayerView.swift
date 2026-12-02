@@ -281,6 +281,24 @@ final class CustomPlayerController: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        // 播放配置版本号监听：setCurrent 最后 +1（URL/头/引擎/拦截器已全部提交），
+        // 单一原子触发——不依赖 SwiftUI .onChange(of: url/headers) 与 $currentEngine
+        // 各自观测不同属性的时序。ChatGPT 原案的 .onChange(of: revision) 在这里
+        // 不适用：CustomPlayerView 里的 viewModel 是 plain let、不是 @ObservedObject，
+        // SwiftUI 收不到它的变化；控制器里的 Combine 订阅是等价的单一触发。
+        // 与 $currentEngine 订阅同款异步跳步（.receive(on:) + Task @MainActor），
+        // 读到的一定是提交后的完整配置；load() 的去重 guard 会拦住多路触发的
+        // 重复调用。旧的两路触发保留：play()/playLine() 的 currentURL = nil 重置
+        // 与 webView 分支的 currentEngine 直设不走 setCurrent，仍靠它们触发 unload。
+        viewModel.$playbackRevision
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.load(url: self.viewModel.playerURL, headers: self.viewModel.currentHeaders)
+                }
+            }
+            .store(in: &cancellables)
         refreshQualityOptions()
     }
 
@@ -953,6 +971,20 @@ final class CustomPlayerController: ObservableObject {
                           let t = loader.lastZeroByteTimeoutAt else { return false }
                     return t > lastUsefulByteAt
                 }()
+                // 30 秒无有用字节：不管有没有在途取回都判死——单次取回超时 12 秒，
+                // 30 秒零字节说明启动已死（在途取回不能无限压住 15 秒规则）。
+                // 例外：MP4 moov 预取单次可长达 30 秒（F2），有未取完的 moov 时
+                // 不判，交给 45 秒绝对上限；HLS 线没有 moov，不受影响。
+                let moovOutstanding: Bool = {
+                    guard let loader = self.activeResourceLoader,
+                          let url = self.lastURL,
+                          let remaining = loader.remainingMoovBytes(for: url) else { return false }
+                    return remaining > 0
+                }()
+                if !moovOutstanding, now.timeIntervalSince(lastUsefulByteAt) >= 30 {
+                    self.failNeverReady(item: item, reason: "起播 30 秒没有进展（在途取回停滞）")
+                    break
+                }
                 if now.timeIntervalSince(lastUsefulByteAt) >= 15,
                    (!(self.activeResourceLoader?.hasLiveFetch ?? false) || zeroByteTimeoutStall) {
                     self.failNeverReady(item: item, reason: "起播长时间没有进展（15 秒无数据）")
