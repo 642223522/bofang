@@ -282,10 +282,11 @@ final class CustomPlayerController: ObservableObject {
             }
             .store(in: &cancellables)
         // 播放配置版本号监听：setCurrent 最后 +1（URL/头/引擎/拦截器已全部提交），
-        // 单一原子触发——不依赖 SwiftUI .onChange(of: url/headers) 与 $currentEngine
-        // 各自观测不同属性的时序。ChatGPT 原案的 .onChange(of: revision) 在这里
+        // 它是配置提交完成的权威触发——不依赖 SwiftUI .onChange(of: url/headers)
+        // 与 $currentEngine 各自观测不同属性的时序（但不是字面唯一的触发：
+        // 旧的两路触发保留，见下）。ChatGPT 原案的 .onChange(of: revision) 在这里
         // 不适用：CustomPlayerView 里的 viewModel 是 plain let、不是 @ObservedObject，
-        // SwiftUI 收不到它的变化；控制器里的 Combine 订阅是等价的单一触发。
+        // SwiftUI 收不到它的变化；控制器里的 Combine 订阅是等价的提交完成信号。
         // 与 $currentEngine 订阅同款异步跳步（.receive(on:) + Task @MainActor），
         // 读到的一定是提交后的完整配置；load() 的去重 guard 会拦住多路触发的
         // 重复调用。旧的两路触发保留：play()/playLine() 的 currentURL = nil 重置
@@ -971,18 +972,36 @@ final class CustomPlayerController: ObservableObject {
                           let t = loader.lastZeroByteTimeoutAt else { return false }
                     return t > lastUsefulByteAt
                 }()
-                // 30 秒无有用字节：不管有没有在途取回都判死——单次取回超时 12 秒，
-                // 30 秒零字节说明启动已死（在途取回不能无限压住 15 秒规则）。
+                // 30 秒无有用字节：只在取回真正停滞时判死，不杀慢启动。
+                // 单次取回总预算上限 30 秒（data()/stream() 的 deadline 赛跑，
+                // 默认 12 秒、moov 放大后封顶 30 秒），且字节只在取回完成时才记
+                // （缓冲式取回）——一次 30 秒内的慢取回完成前零字节是正常的，
+                // 不能只凭“30 秒零字节”判死。停滞的判定是最老在途取回的年龄：
+                // 它已超过 30 秒（超过任何一次取回的最大死线），或根本没有
+                // 在途取回，才说明启动已死。15 秒规则仍先行（无在途取回时
+                // 15 秒即判死，这里只是它够不到的“在途取回假死”兜底）。
                 // 例外：MP4 moov 预取单次可长达 30 秒（F2），有未取完的 moov 时
                 // 不判，交给 45 秒绝对上限；HLS 线没有 moov，不受影响。
-                let moovOutstanding: Bool = {
+                // moov 范围还没定位时 remainingMoovBytes 为 nil——那段窗口由
+                // 在途取回年龄兜底（定位用的头取回在途且未满 30 秒时不判死）。
+                let moovRemaining: Int? = {
                     guard let loader = self.activeResourceLoader,
-                          let url = self.lastURL,
-                          let remaining = loader.remainingMoovBytes(for: url) else { return false }
-                    return remaining > 0
+                          let url = self.lastURL else { return nil }
+                    return loader.remainingMoovBytes(for: url)
                 }()
-                if !moovOutstanding, now.timeIntervalSince(lastUsefulByteAt) >= 30 {
-                    self.failNeverReady(item: item, reason: "起播 30 秒没有进展（在途取回停滞）")
+                let moovOutstanding = (moovRemaining ?? 0) > 0
+                let oldestFetchAge: TimeInterval? = {
+                    guard let loader = self.activeResourceLoader,
+                          let startedAt = loader.oldestLiveFetchStartedAt else { return nil }
+                    return now.timeIntervalSince(startedAt)
+                }()
+                let fetchStalled: Bool = {
+                    guard let age = oldestFetchAge else { return true }
+                    return age > 30
+                }()
+                if !moovOutstanding, fetchStalled, now.timeIntervalSince(lastUsefulByteAt) >= 30 {
+                    print("[Watchdog] 30s no-progress fail: fetchAge=\(oldestFetchAge.map { "\(Int($0))s" } ?? "none") moovRemaining=\(moovRemaining.map { String($0) } ?? "nil") sinceLastByte=\(Int(now.timeIntervalSince(lastUsefulByteAt)))s sinceStartup=\(Int(now.timeIntervalSince(self.viewModel.lineStartupAt)))s")
+                    self.failNeverReady(item: item, reason: "起播 30 秒没有收到有用数据")
                     break
                 }
                 if now.timeIntervalSince(lastUsefulByteAt) >= 15,
