@@ -2008,28 +2008,41 @@ final class WidgetHost: @unchecked Sendable {
         // preservedHeaders 取请求自身的头——协调器重放/canary 时可能换了
         // URL/方法/合并了浏览器 cookie，DoH 回退重建请求必须跟当前请求走，
         // 不能拿原请求的 headers。
-        // 404 修法（2026-12-02，两家 AI 收敛；Gemini + ChatGPT 复审收窄）：
+        // 404 修法（2026-12-02，两家 AI 收敛；Gemini Ship v2，ChatGPT 复审 v2
+        // 又挑三点，收成 v3）：
         // 协调器抛错时不直接把错误丢给模块——模块拿不到响应就回空线，视频直接
         // 判死刑。回退到 plain 原生取流（不走协调器），让模块拿到真实响应自己
         // 判断。只回退这一次，不循环。这个回退真正修的是协调器误判/分流
         // （如某 host 被学成 browserRequired、实际原生能通）那一支。
-        // 门控（ChatGPT 复审，两项 P1 阻塞）：
+        // 门控（ChatGPT v2 复审，三点）：
         // ① 只对 GET/HEAD 回退——POST 重放会重复已处理的写操作；协调器自己的
         //    mayReplayNatively 也是这条线（GET/HEAD 恒可重放，POST 只认
         //    cf-mitigated 头）。
-        // ② 429 与 retryAfterClearance 直接抛回：429 是退避信号别违反；
+        // ② 429、retryAfterClearance、needsUser 直接抛回：429 是退避信号别违反；
         //    retryAfterClearance 是“已通关、请模块重新发起”的明确指令，
-        //    plain 回退拿不到刚通关的 clearance，白烧时间。
+        //    plain 回退拿不到刚通关的 clearance，白烧时间；needsUser 是协调器
+        //    “这站要用户/浏览器过验证”的决定，不是传输失败——分类器是启发式
+        //    的，认不出的 403/200 挑战页会漏成 .forbidden/.ok，把原始 needsUser
+        //    吞掉、验证弹窗就弹不出来。所以 needsUser 不回退。
+        //    只剩 .browserUnavailable（浏览器通道里 HTTPURLResponse 构造失败，
+        //    是协调器内部毛病）与 .browserTooLarge（B 通道体超 2MB 上限，是尺寸
+        //    限制）这两支才回退——它俩都不是“这站要用户验证”的信号。
         // ③ 回退拿到的响应先过 ChallengeClassifier（协调器现成的分类器，
-        //    只读前 16KB、不做网络动作）：仍是挑战/疑似挑战/限流时，把原始
-        //    协调器错误抛回——别把挑战页当真响应交给模块，宿主拿到 needsUser
-        //    才能弹验证/提示；限流也不绕过退避记账。
+        //    只读前 16KB、不做网络动作）：仍是挑战/疑似挑战时，把原始协调器
+        //    错误抛回——别把挑战页当真响应交给模块；分类器只认它认识的挑战
+        //    信号，不认的仍可能漏网，所以第 ② 条 needsUser 直抛才是兜底。
+        //    回退拿到 429 时，把 Retry-After 写进协调器的退避记账
+        //    （recordBackoff），再抛对应的 rateLimited 错误——只抛原始错误
+        //    的话退避记账学不到这次 429。
         // 注意（Gemini 复审 High）：别指望 #EXTM3U 拦挑战页——fetchHTTP 是模块
         // 唯一 HTTP 入口，详情页请求也走这里，而详情页解析看的是 HTML 不是
         // #EXTM3U；上面第 ③ 条分类检查才是真正的拦截。
-        // 回退用收紧的超时（Gemini 复审 Medium）：协调器已判需浏览器 clearance
-        // 的站，plain 取流大概率同样被拦，别在上面烧完整超时窗口；最坏
-        // 12 + 6 = 18 秒，仍在 20 秒备线死线内。
+        // 绝对死线（ChatGPT v2 复审 P1）：min(timeout, 6.0) 不够——协调器自己
+        // 在抛错前做的挑战/会话/预热工作不一定受 timeout 约束，12+6=18 的算
+        // 术只有协调器 12 秒内抛错才成立。改成整个 fetchHTTP 以 timeout 为
+        // 预算：进 do 前记起点，回退前算剩余，没时间了直接抛原始错误，回退
+        // 超时取 min(剩余, 6.0)。
+        let fetchStart = Date()
         let (raw, response): (Data, URLResponse)
         do {
             (raw, response) = try await CFSessionCoordinator.shared.execute(
@@ -2048,20 +2061,24 @@ final class WidgetHost: @unchecked Sendable {
             }
         } catch let cfError as CFSessionError {
             switch cfError {
-            case .rateLimited, .retryAfterClearance:
+            case .rateLimited, .retryAfterClearance, .needsUser:
                 throw cfError
-            case .needsUser, .browserUnavailable, .browserTooLarge:
+            case .browserUnavailable, .browserTooLarge:
                 break
             }
             let fallbackMethod = (request.httpMethod ?? "GET").uppercased()
             guard fallbackMethod == "GET" || fallbackMethod == "HEAD" else {
                 throw cfError
             }
+            let remaining = timeout - Date().timeIntervalSince(fetchStart)
+            guard remaining > 0 else {
+                throw cfError
+            }
             let (fallbackRaw, fallbackResponse) = try await DiagnosticHTTPClient.shared.data(
                 for: request,
                 source: "widget",
                 preservedHeaders: request.allHTTPHeaderFields ?? [:],
-                timeout: min(timeout, 6.0),
+                timeout: min(remaining, 6.0),
                 cookieScope: cookieScope,
                 followRedirects: followRedirects
             )
@@ -2071,8 +2088,13 @@ final class WidgetHost: @unchecked Sendable {
                 method: fallbackMethod
             )
             switch fallbackClass {
-            case .challenge, .probableChallenge, .rateLimited:
+            case .challenge, .probableChallenge:
                 throw cfError
+            case .rateLimited(let retryAfter):
+                if let fallbackHost = request.url?.host?.lowercased(), !fallbackHost.isEmpty {
+                    CFSessionCoordinator.shared.recordBackoff(host: fallbackHost, retryAfter: retryAfter)
+                }
+                throw CFSessionError.rateLimited(host: request.url?.host?.lowercased() ?? "", retryAfter: retryAfter ?? 10)
             case .ok, .transient, .forbidden:
                 break
             }

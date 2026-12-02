@@ -1050,7 +1050,9 @@ final class CFSessionCoordinator: @unchecked Sendable {
 
     /// 429 退避：按 host 记 backoffUntil（Retry-After，上限 60 秒），
     /// 退避期内 GET/HEAD 不再烧 N（见 execute 的短路）。
-    private func recordBackoff(host: String, retryAfter: TimeInterval?) {
+    /// 2026-12-02 v3：由 private 改 internal——WidgetHost 的 fetchHTTP 回退
+    /// 拿到 429 时也要写进同一份退避记账（否则退避学不到回退那次 429）。
+    func recordBackoff(host: String, retryAfter: TimeInterval?) {
         let seconds = min(max(retryAfter ?? 10, 0), 60)
         locked { backoffUntil[host] = Date().addingTimeInterval(seconds) }
     }
