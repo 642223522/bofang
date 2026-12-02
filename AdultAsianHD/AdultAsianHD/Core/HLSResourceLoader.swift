@@ -368,6 +368,18 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         return _liveFetchStartTimes.values.min()
     }
 
+    /// 看门狗：调度器里是否有预算取回在排队/等待（waiters 含正在跑的
+    /// 那个——myTask 持槽位直到 work 完成）。排队者还没进
+    /// fetchUnscheduled，_liveFetchCount 与最老取回年龄都看不见它；
+    /// 15 秒/30 秒空闲规则认它——排队不是空闲（限速墙冷却 ≤10 秒、
+    /// 前序取回 ≤30 秒死线、单键排队 ≤4 个），且 45–90 秒绝对上限
+    /// （从 lineStartupAt 算）仍是兜底，不会无限等。
+    var hasPendingFetch: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _dispatcherState.values.contains { $0.waiters > 0 }
+    }
+
     /// F16：loader 是否已死（线程安全读）。
     var isDead: Bool {
         stateLock.lock()

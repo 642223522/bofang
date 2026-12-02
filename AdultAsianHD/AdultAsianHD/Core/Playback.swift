@@ -1550,11 +1550,20 @@ final class PlayerViewModel: ObservableObject {
                     // 见 1656-1659 行）。重铸路径（markFailed 403/401 重铸）会把
                     // 当前 URL 记进 failedURLs、status 置 .loading，却不设暂缓原因——
                     // 那时 savedReason 为 nil，没有下面的兜底就会永久卡 loading。
+                    // 进块时 status 可能已是 .failed（上一个线失败过，见上面
+                    // 注释）：那时 .failed 臂不能证明是 routeLine 新报的——
+                    // 只有失败原因真的变了，才是 routeLine 刚报的；否则走
+                    // 下面的兜底链（暂缓原因优先于陈旧的旧失败原因）。
+                    let previousFailedReason: String? = {
+                        if case .failed(let r) = self.status { return r }
+                        return nil
+                    }()
                     let savedReason = self.deferredFailureReason
                     if self.routeLine(next) {
                         self.deferredFailureReason = nil
-                    } else if case .failed = self.status {
-                        // routeLine 已自行报终局失败（hlsjs/dash 分支的地址非法）：
+                    } else if case .failed(let newReason) = self.status,
+                              previousFailedReason == nil || newReason != previousFailedReason {
+                        // routeLine 刚自行报了终局失败（hlsjs/dash 分支的地址非法）：
                         // 保留它报的具体原因，不用暂缓的旧原因覆盖；暂缓原因作废。
                         self.deferredFailureReason = nil
                     } else {
