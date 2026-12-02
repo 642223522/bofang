@@ -2008,16 +2008,17 @@ final class WidgetHost: @unchecked Sendable {
         // preservedHeaders 取请求自身的头——协调器重放/canary 时可能换了
         // URL/方法/合并了浏览器 cookie，DoH 回退重建请求必须跟当前请求走，
         // 不能拿原请求的 headers。
-        // 404 修法（2026-12-02，两家 AI 收敛；Gemini Ship v2，ChatGPT 复审 v2
-        // 又挑三点，收成 v3）：
+        // 404 修法（2026-12-02，两家 AI 收敛；Gemini Ship v2/v3，ChatGPT 复审
+        // v2 又挑三点收成 v3、复审 v3 又剩 1 个 P1 + 2 个 P2 收成 v4）：
         // 协调器抛错时不直接把错误丢给模块——模块拿不到响应就回空线，视频直接
         // 判死刑。回退到 plain 原生取流（不走协调器），让模块拿到真实响应自己
         // 判断。只回退这一次，不循环。这个回退真正修的是协调器误判/分流
         // （如某 host 被学成 browserRequired、实际原生能通）那一支。
-        // 门控（ChatGPT v2 复审，三点）：
-        // ① 只对 GET/HEAD 回退——POST 重放会重复已处理的写操作；协调器自己的
-        //    mayReplayNatively 也是这条线（GET/HEAD 恒可重放，POST 只认
-        //    cf-mitigated 头）。
+        // 门控（ChatGPT v2/v3 复审）：
+        // ① 只对无 body 的 GET/HEAD 回退——POST 重放会重复已处理的写操作；
+        //    协调器自己的 mayReplayNatively 也是这条线（GET/HEAD 恒可重放，
+        //    POST 只认 cf-mitigated 头）；v4 再加 httpBody/httpBodyStream
+        //    双空检查，GET/HEAD 带 body 也不回退。
         // ② 429、retryAfterClearance、needsUser 直接抛回：429 是退避信号别违反；
         //    retryAfterClearance 是“已通关、请模块重新发起”的明确指令，
         //    plain 回退拿不到刚通关的 clearance，白烧时间；needsUser 是协调器
@@ -2037,27 +2038,45 @@ final class WidgetHost: @unchecked Sendable {
         // 注意（Gemini 复审 High）：别指望 #EXTM3U 拦挑战页——fetchHTTP 是模块
         // 唯一 HTTP 入口，详情页请求也走这里，而详情页解析看的是 HTML 不是
         // #EXTM3U；上面第 ③ 条分类检查才是真正的拦截。
-        // 绝对死线（ChatGPT v2 复审 P1）：min(timeout, 6.0) 不够——协调器自己
-        // 在抛错前做的挑战/会话/预热工作不一定受 timeout 约束，12+6=18 的算
-        // 术只有协调器 12 秒内抛错才成立。改成整个 fetchHTTP 以 timeout 为
-        // 预算：进 do 前记起点，回退前算剩余，没时间了直接抛原始错误，回退
-        // 超时取 min(剩余, 6.0)。
-        let fetchStart = Date()
+        // 绝对死线（ChatGPT v3 复审 P1）：v3 只算剩余、没给协调器加死线——
+        // 协调器自己超 timeout 时 fetchHTTP 总耗时仍超。v4 用单调时钟
+        // （ContinuousClock；Date() 是墙钟，设备调时钟会扭曲耗时）立一个
+        // 绝对死线，execute 与睡眠竞速：死线到先抛 URLError(.timedOut)，
+        // 取消协调器任务。协调器重验路已有 withTaskCancellationHandler +
+        // Task.checkCancellation（revalidateShared），取消能清理等候者；
+        // URLSession/WebView 操作各有自身超时，取消后收敛。超时错误不是
+        // CFSessionError，下面 catch 不接、直接出 fetchHTTP，不回退——
+        // 剩余时间本就约 0，回退也跑不起来。
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(timeout))
         let (raw, response): (Data, URLResponse)
         do {
-            (raw, response) = try await CFSessionCoordinator.shared.execute(
-                request: request,
-                topLevelSite: CFSessionCoordinator.shared.topLevelSite(forModule: cookieScope),
-                warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope)
-            ) { req in
-                try await DiagnosticHTTPClient.shared.data(
-                    for: req,
-                    source: "widget",
-                    preservedHeaders: req.allHTTPHeaderFields ?? [:],
-                    timeout: timeout,
-                    cookieScope: cookieScope,
-                    followRedirects: followRedirects
-                )
+            (raw, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
+                group.addTask {
+                    try await CFSessionCoordinator.shared.execute(
+                        request: request,
+                        topLevelSite: CFSessionCoordinator.shared.topLevelSite(forModule: cookieScope),
+                        warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope)
+                    ) { req in
+                        try await DiagnosticHTTPClient.shared.data(
+                            for: req,
+                            source: "widget",
+                            preservedHeaders: req.allHTTPHeaderFields ?? [:],
+                            timeout: timeout,
+                            cookieScope: cookieScope,
+                            followRedirects: followRedirects
+                        )
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    throw URLError(.timedOut)
+                }
+                guard let result = try await group.next() else {
+                    throw URLError(.timedOut)
+                }
+                group.cancelAll()
+                return result
             }
         } catch let cfError as CFSessionError {
             switch cfError {
@@ -2067,18 +2086,26 @@ final class WidgetHost: @unchecked Sendable {
                 break
             }
             let fallbackMethod = (request.httpMethod ?? "GET").uppercased()
-            guard fallbackMethod == "GET" || fallbackMethod == "HEAD" else {
+            // GET/HEAD 带 body 也不可回退（ChatGPT v3 复审 P2）：方法本身不是
+            // 完整幂等测试，HTTP 技术上允许 GET/HEAD 带 body；带 body 的
+            // GET 重放会重复发 body。桥接层 GET 调用本就不传 body，这道门是
+            // 兜底——协调器 mayReplayNatively 只查 httpBodyStream，这里连
+            // httpBody 一起查，比协调器更严。
+            guard fallbackMethod == "GET" || fallbackMethod == "HEAD",
+                  request.httpBody == nil,
+                  request.httpBodyStream == nil else {
                 throw cfError
             }
-            let remaining = timeout - Date().timeIntervalSince(fetchStart)
-            guard remaining > 0 else {
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else {
                 throw cfError
             }
+            let remainingSeconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
             let (fallbackRaw, fallbackResponse) = try await DiagnosticHTTPClient.shared.data(
                 for: request,
                 source: "widget",
                 preservedHeaders: request.allHTTPHeaderFields ?? [:],
-                timeout: min(remaining, 6.0),
+                timeout: min(remainingSeconds, 6.0),
                 cookieScope: cookieScope,
                 followRedirects: followRedirects
             )
@@ -2091,6 +2118,10 @@ final class WidgetHost: @unchecked Sendable {
             case .challenge, .probableChallenge:
                 throw cfError
             case .rateLimited(let retryAfter):
+                // 429 归属（ChatGPT v3 复审 P2，已核实无需改码）：协调器退避
+                // 身份就是原始 request host——execute 里 host 取自
+                // request.url.host，退避查找与 N 首试记退避都用这个 host；
+                // 重定向到别处回 429 也记在原始 host 上，与协调器自身行为一致。
                 if let fallbackHost = request.url?.host?.lowercased(), !fallbackHost.isEmpty {
                     CFSessionCoordinator.shared.recordBackoff(host: fallbackHost, retryAfter: retryAfter)
                 }
