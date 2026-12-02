@@ -1996,6 +1996,11 @@ final class WidgetHost: @unchecked Sendable {
         guard let url = URL(string: urlString) else {
             throw WidgetHostError.callFailed("链接格式不对：\(urlString)")
         }
+        // 超时输入校验（ChatGPT v4 复审 P1 附加项）：调用方已把 timeout 夹在
+        // [5, 60]（timeoutInterval 与 GET 内联校验），这里再兜底一次——
+        // 非有限、非正或超大值收敛到默认 12 秒，避免 Duration.seconds 与
+        // deadline 算术收到非法输入。
+        let timeout = timeout.isFinite && timeout > 0 ? min(timeout, 60) : 12
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = timeout
