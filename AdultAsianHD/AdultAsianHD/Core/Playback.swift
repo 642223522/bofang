@@ -391,6 +391,10 @@ final class PlayerViewModel: ObservableObject {
     /// 当前线路走的播放器引擎（路由表定；DetailView 按它显示对应播放器）。
     /// stop() 时重置回 .native。
     @Published var currentEngine: PlayerEngine = .native
+    /// 播放配置版本号：setCurrent 最后 +1（URL/头/引擎/拦截器已全部提交），
+    /// 控制器只认它一个触发（单一原子交接，不依赖 SwiftUI/Combine 各自观测
+    /// 不同属性的时序）。只增不减；&+= 防溢出 trap。
+    @Published private(set) var playbackRevision = 0
     /// 拦截器实例（currentEngine == .nativeIntercepted 时才有）：
     /// ViewModel 强持有，CustomPlayerView 用它给 asset 挂 delegate；
     /// 换线/stop 时释放，旧 item 的 delegate 随 controller 手里的强引用续命到换项。
@@ -1190,6 +1194,9 @@ final class PlayerViewModel: ObservableObject {
         // F12：本线起播时刻——看门狗上限从这里起算。
         lineStartupAt = Date()
         failureReason = nil
+        // 播放配置版本号最后 +1：上面全部属性已提交，控制器读到的一定是完整配置。
+        // setCurrent 全程同步（PlayerViewModel 是 @MainActor），+1 是原子的。
+        playbackRevision &+= 1
         return true
     }
 
@@ -1203,7 +1210,9 @@ final class PlayerViewModel: ObservableObject {
     /// 返回 true 表示这条线已被接手（直链已设、嵌入流程已启动，或已交给对应播放器视图）。
     @discardableResult
     private func routeLine(_ line: PlayLine) -> Bool {
-        // 新线接手：之前暂缓的失败原因作废（那条旧线已不在播）。
+        // 新线接手：之前暂缓的失败原因先留着——只有新线真正接手（返回 true）
+        // 才作废；接手失败时原因要留给调用方报出来（见下面 native 分支）。
+        let savedDeferredReason = deferredFailureReason
         deferredFailureReason = nil
         var engine = self.engine(for: line)
         // P 通道（CF 墙 v3）：这个 host 学到的模式是 browser_required / degraded——
@@ -1231,7 +1240,9 @@ final class PlayerViewModel: ObservableObject {
         noteLedgerEngine(engine)
         switch engine {
         case .native, .nativeIntercepted, .proxy:
-            return setCurrent(line, engine: engine)
+            let ok = setCurrent(line, engine: engine)
+            if !ok { deferredFailureReason = savedDeferredReason }
+            return ok
         case .webView:
             currentEngine = engine
             playEmbedLine(line, skipExtraction: pLane)
@@ -1532,8 +1543,17 @@ final class PlayerViewModel: ObservableObject {
                 let currentFailed = self.currentURL.map { self.failedURLs.contains($0.absoluteString) } ?? false
                 if (statusFailed || currentFailed),
                    let next = merged.first(where: { !self.failedURLs.contains($0.url) }) {
-                    self.deferredFailureReason = nil
-                    self.routeLine(next)
+                    // 暂缓原因先留着：routeLine 接手成功才作废；接手失败（地址非法）
+                    // 时用它报终局失败，不再静默卡 .loading（playLine 已是这套写法，
+                    // 见 1636-1639 行）。
+                    let savedReason = self.deferredFailureReason
+                    if self.routeLine(next) {
+                        self.deferredFailureReason = nil
+                    } else if let reason = savedReason ?? self.deferredFailureReason {
+                        self.deferredFailureReason = nil
+                        self.failureReason = reason
+                        self.status = .failed(reason)
+                    }
                 } else if let deferred = self.deferredFailureReason {
                     // 备线回来了也没有没试过的线：把暂缓的失败原因报出来。
                     self.failureReason = deferred
@@ -1651,6 +1671,9 @@ final class PlayerViewModel: ObservableObject {
             status = .loading
             return
         }
+        // 终局已报：暂缓原因不再留（现网下到这里时它一定已是 nil——备线块与
+        // routeLine 入口都会清；这里是防未来路径只清 isBackupLoading 漏清它）。
+        deferredFailureReason = nil
         failureReason = reason
         status = .failed(reason)
     }
