@@ -396,6 +396,13 @@ final class PlayerViewModel: ObservableObject {
     /// 各自观测不同属性的时序；但不是字面唯一的触发——旧的 url/engine
     /// 触发保留，见 CustomPlayerView）。只增不减；&+= 防溢出 trap。
     @Published private(set) var playbackRevision = 0
+    /// 终局失败版本号：routeLine 内自行报终局失败时 +1（目前只有
+    /// hlsjs/dash 地址非法一处，见 1263 行）。备线块用它判断
+    /// routeLine 是否刚报了新的终局失败——字符串比对不够（新报原因
+    /// 与旧原因文本完全相同时会误判为陈旧）。只增不减；&+= 防溢出 trap。
+    /// 维护规矩：以后 routeLine 里新增自行报失败（status = .failed）
+    /// 且返回 false 的分支时，必须同步 +1，否则备线块的判断失效。
+    private var terminalFailureRevision: UInt64 = 0
     /// 拦截器实例（currentEngine == .nativeIntercepted 时才有）：
     /// ViewModel 强持有，CustomPlayerView 用它给 asset 挂 delegate；
     /// 换线/stop 时释放，旧 item 的 delegate 随 controller 手里的强引用续命到换项。
@@ -1261,6 +1268,7 @@ final class PlayerViewModel: ObservableObject {
             guard let url = URL(string: line.url) else {
                 failureReason = "这条线路的地址不对，播不了"
                 status = .failed("这条线路的地址不对，播不了")
+                terminalFailureRevision &+= 1
                 finalizeLedgerAttempt(outcome: "线路地址不对", playedOK: false)
                 return false
             }
@@ -1554,15 +1562,14 @@ final class PlayerViewModel: ObservableObject {
                     // 注释）：那时 .failed 臂不能证明是 routeLine 新报的——
                     // 只有失败原因真的变了，才是 routeLine 刚报的；否则走
                     // 下面的兜底链（暂缓原因优先于陈旧的旧失败原因）。
-                    let previousFailedReason: String? = {
-                        if case .failed(let r) = self.status { return r }
-                        return nil
-                    }()
+                    // 只有终局失败版本号变了，才是 routeLine 刚报的；字符串
+                    // 比对不够（新报原因与旧原因文本完全相同时会误判为陈旧）。
+                    let previousFailureRevision = self.terminalFailureRevision
                     let savedReason = self.deferredFailureReason
                     if self.routeLine(next) {
                         self.deferredFailureReason = nil
-                    } else if case .failed(let newReason) = self.status,
-                              previousFailedReason == nil || newReason != previousFailedReason {
+                    } else if case .failed = self.status,
+                              self.terminalFailureRevision != previousFailureRevision {
                         // routeLine 刚自行报了终局失败（hlsjs/dash 分支的地址非法）：
                         // 保留它报的具体原因，不用暂缓的旧原因覆盖；暂缓原因作废。
                         self.deferredFailureReason = nil
