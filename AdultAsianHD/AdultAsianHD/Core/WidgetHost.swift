@@ -2008,11 +2008,28 @@ final class WidgetHost: @unchecked Sendable {
         // preservedHeaders 取请求自身的头——协调器重放/canary 时可能换了
         // URL/方法/合并了浏览器 cookie，DoH 回退重建请求必须跟当前请求走，
         // 不能拿原请求的 headers。
-        // 404 修法（2026-12-02，两家 AI 收敛）：协调器抛错时不直接把错误丢给
-        // 模块——模块拿不到响应就回空线，视频直接判死刑。回退到 plain 原生取流
-        // （不走协调器），让模块拿到真实响应自己判断；挑战页会被模块的
-        // #EXTM3U 校验拦下，真正的响应则能出线。只回退这一次，不循环。
-        // 429 退避不回退：别违反限流，直接抛给模块。
+        // 404 修法（2026-12-02，两家 AI 收敛；Gemini + ChatGPT 复审收窄）：
+        // 协调器抛错时不直接把错误丢给模块——模块拿不到响应就回空线，视频直接
+        // 判死刑。回退到 plain 原生取流（不走协调器），让模块拿到真实响应自己
+        // 判断。只回退这一次，不循环。这个回退真正修的是协调器误判/分流
+        // （如某 host 被学成 browserRequired、实际原生能通）那一支。
+        // 门控（ChatGPT 复审，两项 P1 阻塞）：
+        // ① 只对 GET/HEAD 回退——POST 重放会重复已处理的写操作；协调器自己的
+        //    mayReplayNatively 也是这条线（GET/HEAD 恒可重放，POST 只认
+        //    cf-mitigated 头）。
+        // ② 429 与 retryAfterClearance 直接抛回：429 是退避信号别违反；
+        //    retryAfterClearance 是“已通关、请模块重新发起”的明确指令，
+        //    plain 回退拿不到刚通关的 clearance，白烧时间。
+        // ③ 回退拿到的响应先过 ChallengeClassifier（协调器现成的分类器，
+        //    只读前 16KB、不做网络动作）：仍是挑战/疑似挑战/限流时，把原始
+        //    协调器错误抛回——别把挑战页当真响应交给模块，宿主拿到 needsUser
+        //    才能弹验证/提示；限流也不绕过退避记账。
+        // 注意（Gemini 复审 High）：别指望 #EXTM3U 拦挑战页——fetchHTTP 是模块
+        // 唯一 HTTP 入口，详情页请求也走这里，而详情页解析看的是 HTML 不是
+        // #EXTM3U；上面第 ③ 条分类检查才是真正的拦截。
+        // 回退用收紧的超时（Gemini 复审 Medium）：协调器已判需浏览器 clearance
+        // 的站，plain 取流大概率同样被拦，别在上面烧完整超时窗口；最坏
+        // 12 + 6 = 18 秒，仍在 20 秒备线死线内。
         let (raw, response): (Data, URLResponse)
         do {
             (raw, response) = try await CFSessionCoordinator.shared.execute(
@@ -2030,17 +2047,36 @@ final class WidgetHost: @unchecked Sendable {
                 )
             }
         } catch let cfError as CFSessionError {
-            if case .rateLimited = cfError {
+            switch cfError {
+            case .rateLimited, .retryAfterClearance:
+                throw cfError
+            case .needsUser, .browserUnavailable, .browserTooLarge:
+                break
+            }
+            let fallbackMethod = (request.httpMethod ?? "GET").uppercased()
+            guard fallbackMethod == "GET" || fallbackMethod == "HEAD" else {
                 throw cfError
             }
-            (raw, response) = try await DiagnosticHTTPClient.shared.data(
+            let (fallbackRaw, fallbackResponse) = try await DiagnosticHTTPClient.shared.data(
                 for: request,
                 source: "widget",
                 preservedHeaders: request.allHTTPHeaderFields ?? [:],
-                timeout: timeout,
+                timeout: min(timeout, 6.0),
                 cookieScope: cookieScope,
                 followRedirects: followRedirects
             )
+            let fallbackClass = ChallengeClassifier.classify(
+                response: fallbackResponse,
+                bodyHead: Data(fallbackRaw.prefix(16 * 1024)),
+                method: fallbackMethod
+            )
+            switch fallbackClass {
+            case .challenge, .probableChallenge, .rateLimited:
+                throw cfError
+            case .ok, .transient, .forbidden:
+                break
+            }
+            (raw, response) = (fallbackRaw, fallbackResponse)
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         // finalUrl：重定向后的最终落点（URLSession 的 response.url 与 DoH 的
