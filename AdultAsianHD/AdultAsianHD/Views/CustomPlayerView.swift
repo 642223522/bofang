@@ -990,14 +990,23 @@ final class CustomPlayerController: ObservableObject {
                     return loader.remainingMoovBytes(for: url)
                 }()
                 let moovOutstanding = (moovRemaining ?? 0) > 0
+                // 调度器排队也不算停滞/空闲：预算取回在调度器里等前序或
+                // 限速墙冷却时还没进 fetchUnscheduled，_liveFetchCount 与
+                // 最老取回年龄都看不见它；但那不是“没事干”——冷却 ≤10 秒、
+                // 前序取回 ≤30 秒死线、单键排队 ≤4 个。零字节超时停滞
+                // （zeroByteTimeoutStall）仍压过排队：上一次取回已证实
+                // 0 字节超时，排队的重试大概率撞同一堵墙。
+                let hasPendingFetch = self.activeResourceLoader?.hasPendingFetch ?? false
                 let oldestFetchAge: TimeInterval? = {
                     guard let loader = self.activeResourceLoader,
                           let startedAt = loader.oldestLiveFetchStartedAt else { return nil }
                     return now.timeIntervalSince(startedAt)
                 }()
                 let fetchStalled: Bool = {
-                    guard let age = oldestFetchAge else { return true }
-                    return age > 30
+                    if let age = oldestFetchAge { return age > 30 }
+                    // 无在途取回：只有调度器里也没排队工作时才算停滞。
+                    // 45–90 秒绝对上限仍是兜底。
+                    return !hasPendingFetch
                 }()
                 if !moovOutstanding, fetchStalled, now.timeIntervalSince(lastUsefulByteAt) >= 30 {
                     print("[Watchdog] 30s no-progress fail: fetchAge=\(oldestFetchAge.map { "\(Int($0))s" } ?? "none") moovRemaining=\(moovRemaining.map { String($0) } ?? "nil") sinceLastByte=\(Int(now.timeIntervalSince(lastUsefulByteAt)))s sinceStartup=\(Int(now.timeIntervalSince(self.viewModel.lineStartupAt)))s")
@@ -1005,7 +1014,7 @@ final class CustomPlayerController: ObservableObject {
                     break
                 }
                 if now.timeIntervalSince(lastUsefulByteAt) >= 15,
-                   (!(self.activeResourceLoader?.hasLiveFetch ?? false) || zeroByteTimeoutStall) {
+                   ((!(self.activeResourceLoader?.hasLiveFetch ?? false) && !hasPendingFetch) || zeroByteTimeoutStall) {
                     self.failNeverReady(item: item, reason: "起播长时间没有进展（15 秒无数据）")
                     break
                 }
