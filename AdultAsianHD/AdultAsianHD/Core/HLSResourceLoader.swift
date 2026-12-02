@@ -157,6 +157,11 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// F2：在途 fetch() 计数——看门狗的空闲规则认它（有在途取回时不判空闲死；
     /// 上限仍是 bound）。fetch() 是 loader 全部上游取回的 choke 点。
     private var _liveFetchCount = 0
+    /// 30 秒看门狗：在途取回的开始时刻（与 _liveFetchCount 同锁同增减，
+    /// 一个 fetch 一个 UUID；defer 里按 ID 摘掉）。看门狗取其中最老者，
+    /// 判断在途取回是否已超过它自己的强制死线（单次取回总预算上限 30 秒，
+    /// data()/stream() 的 deadline 赛跑钳制，见 NetworkDiagnostics）。
+    private var _liveFetchStartTimes: [UUID: Date] = [:]
 
     // MARK: - Round 2 状态（MP4 修复第二轮：open-ended 有界化 + 预算调度）
 
@@ -350,6 +355,17 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _liveFetchCount > 0
+    }
+
+    /// 30 秒看门狗：最老在途取回的开始时刻（nil = 当前无在途取回）。
+    /// 与 hasLiveFetch 同锁（stateLock）。单次取回总预算上限 30 秒
+    /// （data()/stream() 的 deadline 赛跑钳制，见 NetworkDiagnostics），
+    /// 最老取回超过 30 秒即已超过任何一次取回的最大死线——它是停滞的，
+    /// 不是慢启动；30 秒内则还在死线内，等它完成。
+    var oldestLiveFetchStartedAt: Date? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _liveFetchStartTimes.values.min()
     }
 
     /// F16：loader 是否已死（线程安全读）。
@@ -1145,12 +1161,18 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         // F16：死 loader 不发请求（见 cancelAllPending）。
         if isDead { throw URLError(.cancelled) }
         // F2：在途计数——看门狗的空闲规则认它（有在途取回时不判空闲死）。
+        // 同时记开始时刻：30 秒规则据此判断最老在途取回是否已超过它自己
+        // 的强制死线（单次取回总预算上限 30 秒）。一个 fetch 一个 UUID，
+        // defer 里按 ID 摘掉（与计数同锁同增减）。
+        let fetchID = UUID()
         stateLock.lock()
         _liveFetchCount += 1
+        _liveFetchStartTimes[fetchID] = Date()
         stateLock.unlock()
         defer {
             stateLock.lock()
             _liveFetchCount -= 1
+            _liveFetchStartTimes.removeValue(forKey: fetchID)
             stateLock.unlock()
         }
         var request = URLRequest(url: url)
@@ -2070,12 +2092,17 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private func fetchRangeStreamedAttempt(url: URL, range: Range<Int>, byteCap: Int, timeout: TimeInterval) async throws -> (Data, HTTPURLResponse) {
         if isDead { throw URLError(.cancelled) }
         // F2：在途计数（看门狗认它）。
+        // 开始时刻同记：30 秒规则据此判断最老在途取回是否已超死线
+        // （与 fetchUnscheduled 同款，一个 fetch 一个 UUID）。
+        let fetchID = UUID()
         stateLock.lock()
         _liveFetchCount += 1
+        _liveFetchStartTimes[fetchID] = Date()
         stateLock.unlock()
         defer {
             stateLock.lock()
             _liveFetchCount -= 1
+            _liveFetchStartTimes.removeValue(forKey: fetchID)
             stateLock.unlock()
         }
         var request = URLRequest(url: url)

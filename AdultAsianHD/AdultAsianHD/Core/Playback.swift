@@ -392,8 +392,9 @@ final class PlayerViewModel: ObservableObject {
     /// stop() 时重置回 .native。
     @Published var currentEngine: PlayerEngine = .native
     /// 播放配置版本号：setCurrent 最后 +1（URL/头/引擎/拦截器已全部提交），
-    /// 控制器只认它一个触发（单一原子交接，不依赖 SwiftUI/Combine 各自观测
-    /// 不同属性的时序）。只增不减；&+= 防溢出 trap。
+    /// 它是配置提交完成的权威触发（控制器以它为准，不依赖 SwiftUI/Combine
+    /// 各自观测不同属性的时序；但不是字面唯一的触发——旧的 url/engine
+    /// 触发保留，见 CustomPlayerView）。只增不减；&+= 防溢出 trap。
     @Published private(set) var playbackRevision = 0
     /// 拦截器实例（currentEngine == .nativeIntercepted 时才有）：
     /// ViewModel 强持有，CustomPlayerView 用它给 asset 挂 delegate；
@@ -1195,7 +1196,8 @@ final class PlayerViewModel: ObservableObject {
         lineStartupAt = Date()
         failureReason = nil
         // 播放配置版本号最后 +1：上面全部属性已提交，控制器读到的一定是完整配置。
-        // setCurrent 全程同步（PlayerViewModel 是 @MainActor），+1 是原子的。
+        // setCurrent 全程同步（PlayerViewModel 是 @MainActor），+1 时不会被别的
+        // MainActor 操作插队（MainActor 串行化，不是 CPU 级原子操作）。
         playbackRevision &+= 1
         return true
     }
@@ -1543,13 +1545,26 @@ final class PlayerViewModel: ObservableObject {
                 let currentFailed = self.currentURL.map { self.failedURLs.contains($0.absoluteString) } ?? false
                 if (statusFailed || currentFailed),
                    let next = merged.first(where: { !self.failedURLs.contains($0.url) }) {
-                    // 暂缓原因先留着：routeLine 接手成功才作废；接手失败（地址非法）
-                    // 时用它报终局失败，不再静默卡 .loading（playLine 已是这套写法，
-                    // 见 1636-1639 行）。
+                    // 暂缓原因先留着：routeLine 接手成功才作废；接手失败时必须报一个
+                    // 终局失败，绝不能静默卡 .loading（playLine 已是这套写法，
+                    // 见 1656-1659 行）。重铸路径（markFailed 403/401 重铸）会把
+                    // 当前 URL 记进 failedURLs、status 置 .loading，却不设暂缓原因——
+                    // 那时 savedReason 为 nil，没有下面的兜底就会永久卡 loading。
                     let savedReason = self.deferredFailureReason
                     if self.routeLine(next) {
                         self.deferredFailureReason = nil
-                    } else if let reason = savedReason ?? self.deferredFailureReason {
+                    } else if case .failed = self.status {
+                        // routeLine 已自行报终局失败（hlsjs/dash 分支的地址非法）：
+                        // 保留它报的具体原因，不用暂缓的旧原因覆盖；暂缓原因作废。
+                        self.deferredFailureReason = nil
+                    } else {
+                        // routeLine 接手失败且未报终局：按 savedReason → 暂缓原因 →
+                        // 已有 failureReason → 通用文案的顺序报终局失败。
+                        // failureReason 兜底是防更早的路径已设原因但没设状态。
+                        let reason = savedReason
+                            ?? self.deferredFailureReason
+                            ?? self.failureReason
+                            ?? "无法启动备用播放线路"
                         self.deferredFailureReason = nil
                         self.failureReason = reason
                         self.status = .failed(reason)
