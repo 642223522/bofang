@@ -370,7 +370,6 @@ enum HEV1Probe {
         /// 是否拿到过 HTTP 响应头（任何状态都算——传输本身通了就不必再试 App 传输）。
         private var sawResponse = false
         /// 到量标志：收到 limit 字节后主动 cancel——这是唯一的“预期 cancel”，算成功。
-        /// 到量标志：收到 limit 字节后主动 cancel——这是唯一的“预期 cancel”，算成功。
         private var reachedLimit = false
         private let lock = NSLock()
 
