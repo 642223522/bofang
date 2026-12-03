@@ -217,12 +217,15 @@ final class SoftDecoderPlayerController: ObservableObject {
     /// 建新层：旧层先停掉释放；新层用 SoftDecoderSupport 的选项
     /// （Referer/UA/头、续播点、硬解优先、不注册远程控制）。
     /// KSPlayerLayer(url:options:delegate:) 的签名见官方示例原文。
+    /// hev1 线强制纯软解：探针缓存里是 hev1 时关硬解（VideoToolbox 对 hev1
+    /// 静默黑屏、不触发回退，必须直走 FFmpeg 软解才出画面）。
     private func buildLayer(url: URL, headers: [String: String]?, resumeAt: Double) {
         // 新层：旧 seek 回调作废（代际+1），在途标志清掉。
         seekToken &+= 1
         isSeeking = false
         teardownLayer()
-        let options = SoftDecoderSupport.makeOptions(headers: headers, startPlayTime: resumeAt)
+        let forceSoftwareDecode = HEV1Probe.cachedCodec(for: url.absoluteString, headers: headers ?? [:]) == .hev1
+        let options = SoftDecoderSupport.makeOptions(headers: headers, startPlayTime: resumeAt, forceSoftwareDecode: forceSoftwareDecode)
         let delegate = SoftDecoderLayerDelegate(controller: self)
         let layer = KSPlayerLayer(url: url, options: options, delegate: delegate)
         layerDelegate = delegate
