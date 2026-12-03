@@ -132,27 +132,59 @@ enum MP4MoovParser {
     /// 每条轨的 stsd 必须完整读完（parsedCount == entry_count，且每个 entry
     /// 的完整 box 落进 stsd 体内），否则该轨不计入（ChatGPT 审 bug P1-3：
     /// 截断的 stsd 不能出确定性结论，缓存了错误分类会影响后续路由）。
+    /// 不确定性聚合（ChatGPT 终审 P1-1）：单条轨 fail-closed 不够，整体也
+    /// 必须 fail-closed——任一轨没法完整分类（缺 mdia、hdlr 缺失/不完整、
+    /// minf/stbl/stsd 缺失、entry 读不全），且没确认 hev1 时，整体回
+    /// .unknown，不能拿另一条完整轨的 avc1/hvc1 当定论（截断的那条可能
+    /// 就是 hev1）。明确非视频的轨（hdlr 完整且不是 vide）可安全忽略；
+    /// 任一完整视频轨确认 hev1 可直接回 .hev1（软解通吃，不怕他轨是啥）。
     static func videoCodec(in moov: Data) -> MP4VideoCodec {
         // moov → trak（视频轨）→ mdia → minf → stbl → stsd。
         guard moov.count >= 8 else { return .unknown }
         var found: [String] = []
+        // 有没有没法完整分类的轨（见上）。
+        var uncertain = false
         for trak in partialChildBoxes(of: moov, range: 8..<moov.count, type: "trak") {
-            guard let mdia = partialChildBoxes(of: moov, range: trak, type: "mdia").first else { continue }
+            guard let mdia = partialChildBoxes(of: moov, range: trak, type: "mdia").first else {
+                uncertain = true
+                continue
+            }
             // hdlr 须明确说 vide 才认（缺失/不完整 = 未知，不认——ChatGPT 审 bug P1-2）。
-            guard isVideoTrackPartial(moov, mdia: mdia) == true else { continue }
+            // false = 明确非视频轨，安全忽略；nil = 缺失/不完整，不确定。
+            let video = isVideoTrackPartial(moov, mdia: mdia)
+            if video == false { continue }
+            guard video == true else {
+                uncertain = true
+                continue
+            }
             guard let minf = partialChildBoxes(of: moov, range: mdia, type: "minf").first,
                   let stbl = partialChildBoxes(of: moov, range: minf, type: "stbl").first,
-                  let stsd = partialChildBoxes(of: moov, range: stbl, type: "stsd").first else { continue }
+                  let stsd = partialChildBoxes(of: moov, range: stbl, type: "stsd").first else {
+                uncertain = true
+                continue
+            }
             // stsd body：version/flags(4) + entry_count(4) + entries。
             guard stsd.count >= 8,
-                  let count = u32(moov, at: stsd.lowerBound + 4) else { continue }
+                  let count = u32(moov, at: stsd.lowerBound + 4) else {
+                uncertain = true
+                continue
+            }
             // entry 数上限：一个 entry 至少 8 字节，超了按损坏处理。
-            guard count > 0, count <= 1024 else { continue }
-            // 该轨的 entries：必须全部完整读完才计入（截断/损坏 → 该轨不计入）。
-            guard let entries = stsdEntries(moov, stsd: stsd, count: Int(count)) else { continue }
+            guard count > 0, count <= 1024 else {
+                uncertain = true
+                continue
+            }
+            // 该轨的 entries：必须全部完整读完才计入（截断/损坏 → 该轨不确定）。
+            guard let entries = stsdEntries(moov, stsd: stsd, count: Int(count)) else {
+                uncertain = true
+                continue
+            }
             found.append(contentsOf: entries)
         }
+        // 确认 hev1 优先（软解通吃，不怕他轨不确定）。
         if found.contains("hev1") { return .hev1 }
+        // 任一轨不确定 → 非 hev1 的结论不可信（截断的那条可能是 hev1）。
+        if uncertain { return .unknown }
         if !found.isEmpty, found.allSatisfy({ $0 == "hvc1" }) { return .hvc1 }
         if !found.isEmpty, found.allSatisfy({ $0 == "avc1" }) { return .avc1 }
         if !found.isEmpty { return .other(found.joined(separator: ",")) }
@@ -162,6 +194,8 @@ enum MP4MoovParser {
     /// 一条轨的 stsd sample entry 全读：返回全部 entry 类型；任一 entry
     /// 截断/损坏/越界（或 largesize 读不出）返回 nil（该轨不计入）。
     /// 每个 entry 的完整 box 必须落进 stsd 体内（且在缓冲内）。
+    /// 读完 count 个 entry 后，最终 offset 必须正好落在 stsd 体末尾
+    /// （ChatGPT 终审 P2-6：entry 后的多余字节是结构损坏，不能当完整 stsd）。
     private static func stsdEntries(_ data: Data, stsd: Range<Int>, count: Int) -> [String]? {
         var out: [String] = []
         var offset = stsd.lowerBound + 8
@@ -189,6 +223,8 @@ enum MP4MoovParser {
             out.append(type)
             offset = next.partialValue
         }
+        // 最终 offset 必须正好是体末尾（多余尾巴 = 损坏）。
+        guard offset == bodyEnd else { return nil }
         return out
     }
 

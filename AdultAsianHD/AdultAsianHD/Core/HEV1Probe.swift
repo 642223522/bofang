@@ -11,7 +11,9 @@ import CryptoKit
 enum HEV1Probe {
 
     /// 探针总预算 2 秒（绝对死线；ChatGPT/Gemini：0.5–3 秒，超时即回落默认路由）。
-    private static let probeBudgetSeconds: TimeInterval = 2.0
+    /// 用 Duration 存：ContinuousClock + 只接受 Duration，TimeInterval/Double
+    /// 传给 .seconds 编译不过——Gemini 终审抓到的真编译错。
+    private static let probeBudget: Duration = .seconds(2)
     /// 首取头长度 64KB（moov 在头时 stsd 多半在内；不够再有界补取）。
     private static let headLength = 65536
     /// moov 补取上限 512KB（ChatGPT/Gemini：256–512KB；超了判 unknown，不下整文件）。
@@ -59,7 +61,7 @@ enum HEV1Probe {
             return await existing.value
         }
         // 绝对死线从这里起算（单调时钟），属于这次共享的在途探针，不因等候者重启。
-        let deadline = ContinuousClock.now + .seconds(probeBudgetSeconds)
+        let deadline = ContinuousClock.now + probeBudget
         let task = Task.detached(priority: .userInitiated) {
             await fetchCodec(urlString: urlString, headers: headers, deadline: deadline)
         }
@@ -93,6 +95,11 @@ enum HEV1Probe {
     /// 而播放器 buildLayer 拿到的是 currentHeaders（软解线走的是 Referer+UA 的
     /// 最小集，与 interceptedHeaders 不同）——键里含头会导致 buildLayer 查不到
     /// 探针存的结果，hev1 漏切软解、继续黑屏。只用 URL，两边永远对得上。
+    /// 显式策略（ChatGPT 终审 P2-5）：URL-only 是对“直链视频文件 URL”的策略，
+    /// 不是普遍假设——这类 URL 是带签名的短命文件地址，内容不随请求头协商；
+    /// 即便个别 URL 在 TTL（10 分钟）内换了内容，最坏也只是探针结论过期，
+    /// 回到探针出现之前的行为（AVPlayer），不会比没探针更差；探针结论只用来
+    /// 在同一条线上选 AVPlayer 还是软解，不会把结论用去别的线。
     private static func cacheKey(urlString: String) -> String {
         let digest = SHA256.hash(data: Data(urlString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
@@ -101,12 +108,34 @@ enum HEV1Probe {
     /// 取头 + 解析：一次 Range 取头（64KB），moov 在头内且 stsd 在内即判；
     /// moov 伸出头且总量在上限内时一次有界补取；其它情况一律 .unknown。
     /// 两次取回共享 deadline 的剩余预算（ChatGPT 审 bug P1-4）。
+    /// 死线硬边界（ChatGPT 终审 P1-3）：整个探针与死线竞速——死线到即取消
+    /// 在途取回并回 .unknown（P2-7 的 detached 任务也因此在死线处收敛，
+    /// 调用方放弃后最多再跑到死线，不会无限滞留）。
     private static func fetchCodec(urlString: String, headers: [String: String], deadline: ContinuousClock.Instant) async -> MP4MoovParser.MP4VideoCodec {
+        await withTaskGroup(of: MP4MoovParser.MP4VideoCodec.self) { group in
+            group.addTask {
+                await fetchCodecInner(urlString: urlString, headers: headers, deadline: deadline)
+            }
+            group.addTask {
+                if deadline > ContinuousClock.now {
+                    try? await Task.sleep(until: deadline, tolerance: .milliseconds(10))
+                }
+                return .unknown
+            }
+            let result = await group.next() ?? .unknown
+            group.cancelAll()
+            return result
+        }
+    }
+
+    private static func fetchCodecInner(urlString: String, headers: [String: String], deadline: ContinuousClock.Instant) async -> MP4MoovParser.MP4VideoCodec {
         guard let url = URL(string: urlString),
               url.scheme == "http" || url.scheme == "https" else { return .unknown }
         // ① 取头 64KB（Range；服务器忽略 Range 时用字节上限截断，绝不下全文件）。
         guard let head = await fetchRange(url: url, headers: headers, offset: 0, length: headLength, deadline: deadline) else { return .unknown }
         if Task.isCancelled { return .unknown }
+        // 死线后取到的数据不许用来分类（P1-3：显式死线检查）。
+        guard ContinuousClock.now <= deadline else { return .unknown }
         // ② 头里定位 moov（fileLength 传 nil：尾部 moov 不推断，直接判 unknown）。
         guard let moovRange = MP4MoovParser.moovRange(in: head, fileLength: nil) else { return .unknown }
         // 头里已有的 moov 部分（moov 可能伸出头）。
@@ -122,6 +151,7 @@ enum HEV1Probe {
         guard remaining > 0 else { return .unknown }
         guard let extra = await fetchRange(url: url, headers: headers, offset: head.count, length: remaining, deadline: deadline) else { return .unknown }
         if Task.isCancelled { return .unknown }
+        guard ContinuousClock.now <= deadline else { return .unknown }
         var moovData = headMoov
         moovData.append(extra)
         guard moovData.count >= 8 else { return .unknown }
@@ -129,15 +159,38 @@ enum HEV1Probe {
     }
 
     /// 有界 Range 取回：只读到请求的 length 字节即停（服务器忽略 Range 回 200
-    /// 全文件时也不下全文件）。返回 nil = 网络错/超时/状态非 2xx/读不到字节/
-    /// Range 响应校验不过（ChatGPT 审 bug P1-1）。
-    /// 每次取回的预算 = deadline 剩余时间（不是固定的 2 秒），两次取回共享总预算。
+    /// 全文件时也不下全文件）。返回 nil = 网络错/超时/状态非 200/206/读不到字节/
+    /// Range 响应校验不过（ChatGPT 审 bug P1-1、终审 P1-2）。
+    /// 每次取回的预算 = deadline 剩余时间（不是固定的 2 秒），两次取回共享总预算；
+    /// 预算不设下限（ChatGPT 终审 P1-3：0.1 秒下限会超死线）。
+    /// 路由（ChatGPT 终审 P1-4）：平时走自己的有界直连（到量即停）；host 已知
+    /// 直连不可靠（强制 host / 熔断）时直接走 App 传输；直连连响应头都没拿到
+    /// （DNS/传输失败）时，剩余预算内再走一次 App 传输兜底。三种情况失败都
+    /// 是 fail open（回 nil → AVPlayer），不回归。
     private static func fetchRange(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> Data? {
         guard offset >= 0, length > 0 else { return nil }
-        // 剩余预算：死线已过直接失败，不发请求。
+        guard deadline - ContinuousClock.now > .zero else { return nil }
+        // 已知直连不可靠的 host：直接走 App 传输，不浪费直连。
+        if DiagnosticHTTPClient.shared.needsAppTransport(host: url.host) {
+            return await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+        }
+        let direct = await fetchRangeDirect(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+        if let data = direct.data { return data }
+        // 直连拿到了响应头（状态/校验失败、服务器问题）：传输本身是通的，
+        // 再走 App 传输也不会变好，不重试。
+        if direct.sawResponse { return nil }
+        // 直连连响应头都没拿到：DNS/传输层失败，剩余预算内走一次 App 传输兜底。
+        return await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+    }
+
+    /// 有界直连：delegate 版 data task，到量即 cancel；data(for:) 会把整响应
+    /// 当内存下完，不能用。返回（数据，是否拿到过响应头）。
+    private static func fetchRangeDirect(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> (data: Data?, sawResponse: Bool) {
+        guard offset >= 0, length > 0 else { return (nil, false) }
+        // 剩余预算：死线已过直接失败，不发请求（不设下限，见 fetchRange）。
         let remaining = deadline - ContinuousClock.now
-        guard remaining > .zero else { return nil }
-        let budgetSeconds = max(remaining / .seconds(1), 0.1)
+        guard remaining > .zero else { return (nil, false) }
+        let budgetSeconds = remaining / .seconds(1)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         for (key, value) in headers {
@@ -149,14 +202,127 @@ enum HEV1Probe {
         // timeoutIntervalForResource（整个资源的总时长，慢速涓流也逃不掉——
         // ChatGPT 审 bug P1-4：单靠 timeoutInterval 挡不住涓流）。
         request.timeoutInterval = budgetSeconds
-        // 用 delegate 版 data task：到量即 cancel（服务器忽略 Range 回 200 全文件
-        // 时也不下全文件）；data(for:) 会把整响应当内存下完，不能用。
-        return await withCheckedContinuation { continuation in
-            let fetcher = BoundedFetcher(limit: length, expectedOffset: offset, resourceTimeout: budgetSeconds) { result in
-                continuation.resume(returning: result)
+        // 取消处理器：死线竞速取消本任务时停掉在途的 URLSession（P1-3）；
+        // fetcher 未建好就被取消时不启动（见 continuation 里的 isCancelled 检查
+        // 与 BoundedFetcher.start 里的 resume 前检查）。
+        final class FetcherBox: @unchecked Sendable { var fetcher: BoundedFetcher? }
+        let box = FetcherBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: (nil, false))
+                    return
+                }
+                let fetcher = BoundedFetcher(limit: length, expectedOffset: offset, resourceTimeout: budgetSeconds) { data, sawResponse in
+                    continuation.resume(returning: (data: data, sawResponse: sawResponse))
+                }
+                box.fetcher = fetcher
+                fetcher.start(request: request)
             }
-            fetcher.start(request: request)
+        } onCancel: {
+            box.fetcher?.cancel()
         }
+    }
+
+    /// App 传输路（DiagnosticHTTPClient.stream：DoH-first、强制传输、代理感知，
+    /// 与模块取流同一条路）。只在两类情况用：host 已知直连不可靠，或直连连
+    /// 响应头都没拿到。注意 stream() 的 URLSession 分支是缓冲的（收齐再成流，
+    /// 档位上限 4MB，超了直接抛错不回流）——Range 不被接受的大文件在那条分支
+    /// 上拿不到头几 KB；但那时本来也只能 fail open，不回归。DoH 分支是真流式，
+    /// 读到 length 字节即停。
+    private static func fetchRangeViaAppTransport(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> Data? {
+        guard offset >= 0, length > 0 else { return nil }
+        let remaining = deadline - ContinuousClock.now
+        guard remaining > .zero else { return nil }
+        let budgetSeconds = remaining / .seconds(1)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.setValue("bytes=\(offset)-\(offset + length - 1)", forHTTPHeaderField: "Range")
+        request.timeoutInterval = budgetSeconds
+        do {
+            let (response, stream) = try await DiagnosticHTTPClient.shared.stream(
+                for: request, source: "hev1-probe", timeout: budgetSeconds, tier: .playlist)
+            // 响应头先验状态：只接受 200/206，offset>0 只接受 206。
+            guard response.statusCode == 200 || response.statusCode == 206,
+                  expectedOffsetAllows(response.statusCode, expectedOffset: offset) else { return nil }
+            let contentRange = response.value(forHTTPHeaderField: "Content-Range")
+                .flatMap { parseContentRange($0) }
+            var data = Data()
+            data.reserveCapacity(min(length, 65536))
+            for try await chunk in stream {
+                let take = min(chunk.count, length - data.count)
+                if take > 0 {
+                    data.append(chunk[chunk.startIndex..<(chunk.startIndex + take)])
+                }
+                // 够了立即停，不等下一块（服务器忽略 Range 回整文件时下一块可能很久才到）。
+                if data.count >= length { break }
+                if Task.isCancelled { return nil }
+            }
+            guard ContinuousClock.now <= deadline else { return nil }
+            let truncated = data.count >= length
+            guard validateRangeResponse(
+                statusCode: response.statusCode, contentRange: contentRange,
+                dataCount: data.count, expectedOffset: offset,
+                length: length, truncated: truncated) else { return nil }
+            return data.isEmpty ? nil : data
+        } catch {
+            return nil
+        }
+    }
+
+    /// 状态与 offset 的关系：offset==0 接受 200/206；offset>0 只接受 206。
+    private static func expectedOffsetAllows(_ statusCode: Int, expectedOffset: Int) -> Bool {
+        if expectedOffset > 0 { return statusCode == 206 }
+        return statusCode == 200 || statusCode == 206
+    }
+
+    /// Range 响应校验（ChatGPT 审 bug P1-1、终审 P1-2；直连与 App 传输两路共用）：
+    /// - 状态：offset==0 接受 200（整文件回，无 Content-Range 可验）或 206；
+    ///   offset>0 只接受 206。
+    /// - 206 须带可解析的 Content-Range，且起点 == 请求 offset。
+    /// - total 一致性：total 为数字时须 > end（end 是 0-based 末字节）。
+    /// - truncated（已拿到请求长度）：声明范围至少覆盖整个请求长度。
+    /// - 正常结束：声明长度须 == 实际数据，且要么覆盖整个请求长度，要么是
+    ///   文件尾（total 已知且 end == total-1，文件在窗口内结束）。
+    /// - 200（offset==0）：整文件回，直接接受（解析层按截断/不确定处理）。
+    private static func validateRangeResponse(
+        statusCode: Int,
+        contentRange: (start: Int, end: Int, total: Int?)?,
+        dataCount: Int,
+        expectedOffset: Int,
+        length: Int,
+        truncated: Bool
+    ) -> Bool {
+        guard dataCount > 0 else { return false }
+        if statusCode == 200 {
+            return expectedOffset == 0
+        }
+        guard statusCode == 206,
+              let parsed = contentRange,
+              parsed.start == expectedOffset else { return false }
+        // total 一致性：有 total 时它须大于 end。
+        if let total = parsed.total {
+            guard total > parsed.end else { return false }
+        }
+        let claimedLength = parsed.end - parsed.start + 1
+        guard claimedLength > 0 else { return false }
+        if truncated {
+            // 到量截断：声明范围至少覆盖整个请求长度。
+            return claimedLength >= length
+        }
+        // 正常结束：声明长度须等于实际数据。
+        guard claimedLength == dataCount else { return false }
+        if claimedLength == length { return true }
+        // 文件尾：total 已知且 end == total-1，文件在窗口内结束。
+        if let total = parsed.total,
+           parsed.end == total - 1,
+           total - 1 < expectedOffset + length - 1 {
+            return true
+        }
+        return false
     }
 
     /// Content-Range 解析："bytes <start>-<end>/<total>" → (start, end, total)。
@@ -194,18 +360,21 @@ enum HEV1Probe {
         private let limit: Int
         private let expectedOffset: Int
         private let resourceTimeout: TimeInterval
-        private let completion: (Data?) -> Void
+        private let completion: (Data?, Bool) -> Void
         private var data = Data()
         private var statusCode: Int?
         private var contentRange: String?
         private var session: URLSession?
         private var task: URLSessionDataTask?
         private var finished = false
+        /// 是否拿到过 HTTP 响应头（任何状态都算——传输本身通了就不必再试 App 传输）。
+        private var sawResponse = false
+        /// 到量标志：收到 limit 字节后主动 cancel——这是唯一的“预期 cancel”，算成功。
         /// 到量标志：收到 limit 字节后主动 cancel——这是唯一的“预期 cancel”，算成功。
         private var reachedLimit = false
         private let lock = NSLock()
 
-        init(limit: Int, expectedOffset: Int, resourceTimeout: TimeInterval, completion: @escaping (Data?) -> Void) {
+        init(limit: Int, expectedOffset: Int, resourceTimeout: TimeInterval, completion: @escaping (Data?, Bool) -> Void) {
             self.limit = limit
             self.expectedOffset = expectedOffset
             self.resourceTimeout = resourceTimeout
@@ -220,20 +389,37 @@ enum HEV1Probe {
             self.session = session
             let task = session.dataTask(with: request)
             self.task = task
+            // 取消已到（死线竞速先取消了任务）就别 resume，白白再跑一个取回。
+            if Task.isCancelled {
+                finish(success: false)
+                return
+            }
             task.resume()
+        }
+
+        /// 外部取消（死线竞速）：停掉任务与会话并完成回调（只完成一次，见 finish）。
+        func cancel() {
+            task?.cancel()
+            session?.invalidateAndCancel()
+            finish(success: false)
         }
 
         /// 完成并回调：success 为 true 才回数据，否则回 nil。
         /// 调用方：到量 cancel（reachedLimit）与正常结束（无错）传 true；
-        /// 非 2xx、Range 校验不过、超时/断网/非预期 cancel 传 false。
+        /// 非 200/206、Range 校验不过、超时/断网/非预期 cancel 传 false。
+        /// 回调与数据在锁内一次性取走（Gemini 终审：cancel/invalidate 放锁外
+        /// 两线程可能各调一次；cancel 本身幂等、无错判，但按它说的收紧）。
         private func finish(success: Bool) {
             lock.lock()
             guard !finished else { lock.unlock(); return }
             finished = true
+            let cb = completion
+            let payload = (success && !data.isEmpty) ? data : nil
+            let saw = sawResponse
             lock.unlock()
             task?.cancel()
             session?.invalidateAndCancel()
-            completion(success ? (data.isEmpty ? nil : data) : nil)
+            cb(payload, saw)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -242,6 +428,8 @@ enum HEV1Probe {
                 finish(success: false)
                 return
             }
+            // 拿到响应头了（任何状态都算）——传输本身通了，直连失败也不必再试 App 传输。
+            sawResponse = true
             statusCode = http.statusCode
             // Content-Range 头（大小写不敏感地取）。
             for (key, value) in http.allHeaderFields {
@@ -251,7 +439,16 @@ enum HEV1Probe {
                     break
                 }
             }
-            guard (200...299).contains(http.statusCode) else {
+            // 只接受 200/206：其它 2xx（如 204）没有可用体，收到响应头就拒，
+            // 不读体（Gemini 终审收紧；之前是 200...299，靠后校验才拒）。
+            // offset > 0 时只接受 206（服务器忽略 Range 回 200 文件头必须拒）。
+            let statusOK: Bool
+            if expectedOffset > 0 {
+                statusOK = http.statusCode == 206
+            } else {
+                statusOK = http.statusCode == 200 || http.statusCode == 206
+            }
+            guard statusOK else {
                 completionHandler(.cancel)
                 finish(success: false)
                 return
@@ -305,47 +502,17 @@ enum HEV1Probe {
             finish(success: validateRangeResponse(truncated: false))
         }
 
-        /// Range 响应校验（ChatGPT 审 bug P1-1）：
-        /// - offset == 0：接受 200（文件头）或 206（Content-Range 起点须为 0）。
-        /// - offset > 0：必须 206，且 Content-Range 起点等于请求 offset，
-        ///   （服务器忽略 Range 回 200 文件头时，无 Content-Range / 起点不对 → 拒绝）。
-        /// - truncated（到量截断）：声明长度可大于实际拿到的数据（服务器多给了，
-        ///   我们只取前 limit 字节；起点对了，截断到的数据就是对的）。
-        /// - 非 truncated（服务器正常结束）：声明长度必须等于实际数据
-        ///   （服务器没少给、没多给；少给说明连接被截断）。
+        /// Range 响应校验：走共用的静态校验（见 HEV1Probe.validateRangeResponse，
+        /// 直连与 App 传输两路同一套规则）。
         private func validateRangeResponse(truncated: Bool) -> Bool {
             guard let statusCode else { return false }
-            guard !data.isEmpty else { return false }
-            if expectedOffset == 0 {
-                if statusCode == 200 {
-                    return true
-                }
-                if statusCode == 206 {
-                    guard let cr = contentRange,
-                          let parsed = HEV1Probe.parseContentRange(cr),
-                          parsed.start == 0 else { return false }
-                    return validateClaimedLength(parsed: parsed, truncated: truncated)
-                }
-                return false
-            }
-            // offset > 0：必须 206 + Content-Range 起点等于请求 offset。
-            guard statusCode == 206,
-                  let cr = contentRange,
-                  let parsed = HEV1Probe.parseContentRange(cr),
-                  parsed.start == expectedOffset else { return false }
-            return validateClaimedLength(parsed: parsed, truncated: truncated)
-        }
-
-        /// 声明范围长度校验：起点对了之后，声明长度与实际数据的关系。
-        /// - truncated：声明长度 >= 实际数据（服务器多给，我们截断取前 limit 字节）。
-        /// - 非 truncated：声明长度 == 实际数据（服务器不多不少正好给完）。
-        private func validateClaimedLength(parsed: (start: Int, end: Int, total: Int?), truncated: Bool) -> Bool {
-            let claimedLength = parsed.end - parsed.start + 1
-            guard claimedLength > 0 else { return false }
-            if truncated {
-                return claimedLength >= data.count
-            }
-            return claimedLength == data.count
+            return HEV1Probe.validateRangeResponse(
+                statusCode: statusCode,
+                contentRange: contentRange.flatMap { HEV1Probe.parseContentRange($0) },
+                dataCount: data.count,
+                expectedOffset: expectedOffset,
+                length: limit,
+                truncated: truncated)
         }
     }
 }

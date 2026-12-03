@@ -800,6 +800,17 @@ final class DiagnosticHTTPClient: @unchecked Sendable {
         return moduleForcedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
+    /// hev1 探针用：该 host 是否已知直连 URLSession 不可靠、必须走 App 专属
+    /// 传输（模块声明的强制 host / 熔断跳闸的 host）。探针平时走自己的有界
+    /// 取回（到量即停、不下整文件）；这类 host 直接走 stream()（DoH/强制
+    /// 传输/代理路由）。DoH-first（含未知 host）不算在这里——未知 host 直连
+    /// 多半能通（尤其开节点时 DNS 走节点）；直连拿不到响应头时探针会再走
+    /// 一次 App 传输兜底（见 HEV1Probe.fetchRange），失败也只是 fail open。
+    func needsAppTransport(host: String?) -> Bool {
+        guard let host else { return false }
+        return isForcedTransportHost(host) || isBreakerTripped(host: host)
+    }
+
     /// 熔断器是否跳闸（同世代 + 未过期）。
     private func isBreakerTripped(host: String?) -> Bool {
         guard let host = host?.lowercased(), !host.isEmpty else { return false }
