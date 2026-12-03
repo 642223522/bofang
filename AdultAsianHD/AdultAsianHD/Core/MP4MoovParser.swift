@@ -129,13 +129,17 @@ enum MP4MoovParser {
     /// moov 里全部视频轨的 stsd sample entry 分类（见 MP4VideoCodec）。
     /// 用 partialChildBoxes 走（moov 可能只取了一段——stsd 靠前时不必取
     /// 完整 moov；box 伸出缓冲时 body 按缓冲截断，仍能找到靠前的孩子）。
+    /// 每条轨的 stsd 必须完整读完（parsedCount == entry_count，且每个 entry
+    /// 的完整 box 落进 stsd 体内），否则该轨不计入（ChatGPT 审 bug P1-3：
+    /// 截断的 stsd 不能出确定性结论，缓存了错误分类会影响后续路由）。
     static func videoCodec(in moov: Data) -> MP4VideoCodec {
         // moov → trak（视频轨）→ mdia → minf → stbl → stsd。
         guard moov.count >= 8 else { return .unknown }
         var found: [String] = []
         for trak in partialChildBoxes(of: moov, range: 8..<moov.count, type: "trak") {
             guard let mdia = partialChildBoxes(of: moov, range: trak, type: "mdia").first else { continue }
-            guard isVideoTrackPartial(moov, mdia: mdia) else { continue }
+            // hdlr 须明确说 vide 才认（缺失/不完整 = 未知，不认——ChatGPT 审 bug P1-2）。
+            guard isVideoTrackPartial(moov, mdia: mdia) == true else { continue }
             guard let minf = partialChildBoxes(of: moov, range: mdia, type: "minf").first,
                   let stbl = partialChildBoxes(of: moov, range: minf, type: "stbl").first,
                   let stsd = partialChildBoxes(of: moov, range: stbl, type: "stsd").first else { continue }
@@ -144,20 +148,9 @@ enum MP4MoovParser {
                   let count = u32(moov, at: stsd.lowerBound + 4) else { continue }
             // entry 数上限：一个 entry 至少 8 字节，超了按损坏处理。
             guard count > 0, count <= 1024 else { continue }
-            var offset = stsd.lowerBound + 8
-            let bodyEnd = stsd.upperBound
-            for _ in 0..<Int(count) {
-                // entry 头：size(4) + type(4)。
-                guard offset + 8 <= bodyEnd, offset + 8 <= moov.count,
-                      let size = u32(moov, at: offset), size >= 8 else { break }
-                let type = boxType(moov, at: offset)
-                guard !type.isEmpty else { break }
-                found.append(type)
-                // checked 前进：size 是 u32，offset + size 可能溢出。
-                let next = offset.addingReportingOverflow(Int(size))
-                guard !next.overflow, next.partialValue > offset, next.partialValue <= bodyEnd else { break }
-                offset = next.partialValue
-            }
+            // 该轨的 entries：必须全部完整读完才计入（截断/损坏 → 该轨不计入）。
+            guard let entries = stsdEntries(moov, stsd: stsd, count: Int(count)) else { continue }
+            found.append(contentsOf: entries)
         }
         if found.contains("hev1") { return .hev1 }
         if !found.isEmpty, found.allSatisfy({ $0 == "hvc1" }) { return .hvc1 }
@@ -166,11 +159,47 @@ enum MP4MoovParser {
         return .unknown
     }
 
-    /// 该 trak 是不是视频轨（partial 版）：mdia 下 hdlr 的 handler_type == "vide"。
-    /// hdlr 缺失时认这条轨（与 isVideoTrack 同款；stsd 解析失败会再挡一次）。
-    private static func isVideoTrackPartial(_ data: Data, mdia: Range<Int>) -> Bool {
-        guard let hdlr = partialChildBoxes(of: data, range: mdia, type: "hdlr").first else { return true }
-        guard hdlr.count >= 12 else { return false }
+    /// 一条轨的 stsd sample entry 全读：返回全部 entry 类型；任一 entry
+    /// 截断/损坏/越界（或 largesize 读不出）返回 nil（该轨不计入）。
+    /// 每个 entry 的完整 box 必须落进 stsd 体内（且在缓冲内）。
+    private static func stsdEntries(_ data: Data, stsd: Range<Int>, count: Int) -> [String]? {
+        var out: [String] = []
+        var offset = stsd.lowerBound + 8
+        let bodyEnd = stsd.upperBound
+        for _ in 0..<count {
+            // entry 头：size(4) + type(4)；largesize（size==1）再读 u64。
+            guard offset + 8 <= bodyEnd, offset + 8 <= data.count,
+                  let size32 = u32(data, at: offset) else { return nil }
+            var size = Int(size32)
+            var headerSize = 8
+            if size32 == 1 {
+                guard offset + 16 <= bodyEnd, offset + 16 <= data.count,
+                      let large = u64(data, at: offset + 8),
+                      large >= 16, large <= UInt64(Int.max) else { return nil }
+                size = Int(large)
+                headerSize = 16
+            }
+            guard size >= headerSize else { return nil }
+            let type = boxType(data, at: offset)
+            guard !type.isEmpty else { return nil }
+            // 完整 box 必须落进 stsd 体内（且在缓冲内）。
+            let next = offset.addingReportingOverflow(size)
+            guard !next.overflow, next.partialValue > offset,
+                  next.partialValue <= bodyEnd, next.partialValue <= data.count else { return nil }
+            out.append(type)
+            offset = next.partialValue
+        }
+        return out
+    }
+
+    /// 该 trak 是不是视频轨（partial 版，三态）：mdia 下 hdlr 的 handler_type == "vide"。
+    /// - true：hdlr 完整且明确是 vide。
+    /// - false：hdlr 完整且明确不是 vide。
+    /// - nil：hdlr 缺失或不完整（moov 截断/损坏）——未知，不认（ChatGPT 审 bug P1-2：
+    ///   缺失 hdlr 不能当成视频轨的证据；探针宁可判 unknown 回 AVPlayer，也不误判）。
+    private static func isVideoTrackPartial(_ data: Data, mdia: Range<Int>) -> Bool? {
+        guard let hdlr = partialChildBoxes(of: data, range: mdia, type: "hdlr").first else { return nil }
+        guard hdlr.count >= 12 else { return nil }
         let handler = String(bytes: data[(hdlr.lowerBound + 8)..<(hdlr.lowerBound + 12)], encoding: .ascii) ?? ""
         return handler == "vide"
     }
