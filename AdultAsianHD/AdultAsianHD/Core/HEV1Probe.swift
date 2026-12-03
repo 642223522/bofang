@@ -564,8 +564,13 @@ enum HEV1Probe {
                 }
             }
             lock.lock()
-            statusCode = http.statusCode
-            contentRange = rangeHeader
+            // 锁内再验一次 finished：早先的检查与这次写之间取消可能已到，
+            // 已完成就不再写状态（ChatGPT v7 要求核实的点——确认原先没验，
+            // 这里补上；finish 后没人再读这两个值，但写了就是脏状态）。
+            if !finished {
+                statusCode = http.statusCode
+                contentRange = rangeHeader
+            }
             lock.unlock()
             // 只接受 200/206：其它 2xx（如 204）没有可用体，收到响应头就拒，
             // 不读体（Gemini 终审收紧；之前是 200...299，靠后校验才拒）。

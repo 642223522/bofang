@@ -93,16 +93,24 @@ enum MP4MoovParser {
     /// largesize moov 的子 box 从 16 开始，从 8 读会把 largesize 尾巴当
     /// box 头、hev1 漏判；durationSeconds 原先从 0 开始扫，第一个读到
     /// 的就是外层 moov 自身、mvhd 永远找不到。）
+    /// 外层尺寸校验（ChatGPT v7）：声明尺寸须 ≥ 实际字节数——声明比数据
+    /// 小（声明 box 之后还有尾巴字节）时返回 nil，绝不把 box 外的字节当
+    /// moov body 解析；声明比数据大（截断头）时允许，因为探针本来就只传
+    /// 64KB 截断头进来（headMoov），截断的判断交给 videoCodec 的不确定
+    /// 性聚合 + stsdEntries 的“entry 必须完整落进已取字节”——截断头只有
+    /// stsd entry 本身完整时才能探出 hev1，不会误报。注意不能要求声明
+    /// == 实际长度，那会把所有截断头都挡掉、hev1 再也探不到。
     private static func moovBodyRange(_ moov: Data) -> Range<Int>? {
         guard moov.count >= 8, boxType(moov, at: 0) == "moov",
               let size32 = u32(moov, at: 0) else { return nil }
         if size32 == 1 {
             guard moov.count >= 16,
                   let large = u64(moov, at: 8),
-                  large >= 16, large <= UInt64(Int.max) else { return nil }
+                  large >= 16, large <= UInt64(Int.max),
+                  large >= UInt64(moov.count) else { return nil }
             return 16..<moov.count
         }
-        guard size32 == 0 || size32 >= 8 else { return nil }
+        guard size32 == 0 || (size32 >= 8 && Int(size32) >= moov.count) else { return nil }
         return 8..<moov.count
     }
 
