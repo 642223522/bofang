@@ -114,6 +114,23 @@ enum MP4MoovParser {
         return 8..<moov.count
     }
 
+    /// 外层 moov 是否截断：声明尺寸 > 实际字节数（调用方只传了头的一部分）。
+    /// size==0（到文件尾）无法判断，按不截断计——探针里 size==0 的 moov
+    /// 根本到不了 videoCodec（moovRange 遇 size==0 直接回 nil）。
+    /// （ChatGPT v8 X1：截断安全性的最后一块——可用字节恰好落在 box 边界
+    /// 时各层遍历都报完整，不靠这个判断就看不出后面还藏着轨。）
+    private static func moovTruncated(_ moov: Data) -> Bool {
+        guard moov.count >= 8, boxType(moov, at: 0) == "moov",
+              let size32 = u32(moov, at: 0) else { return false }
+        if size32 == 1 {
+            guard moov.count >= 16,
+                  let large = u64(moov, at: 8) else { return false }
+            return large > UInt64(moov.count)
+        }
+        if size32 == 0 { return false }
+        return Int(size32) > moov.count
+    }
+
     /// 文件头合理性检查（ChatGPT v5 P1-1，hev1 探针用）：首个 box 结构须合法——
     /// size ≥ 8、type 为 4 个 ASCII 字母/数字、size 不超出已取到的字节数。
     /// 挑战页/登录页/错误页（HTML 体，如 "<!DO"/"<htm"）首字节不是合法 box，
@@ -269,7 +286,10 @@ enum MP4MoovParser {
         // 确认 hev1 优先（软解通吃，不怕他轨不确定）。
         if found.contains("hev1") { return .hev1 }
         // 任一轨不确定 → 非 hev1 的结论不可信（截断的那条可能是 hev1）。
-        if uncertain { return .unknown }
+        // 截断头也一样：可用字节恰好落在 box 边界时各层遍历都报完整，
+        // 但声明尺寸之外的轨可能藏着 hev1——非 hev1 结论一样不可信
+        // （ChatGPT v8 X1：补上这最后一块，截断安全性才算闭环）。
+        if uncertain || moovTruncated(moov) { return .unknown }
         if !found.isEmpty, found.allSatisfy({ $0 == "hvc1" }) { return .hvc1 }
         if !found.isEmpty, found.allSatisfy({ $0 == "avc1" }) { return .avc1 }
         if !found.isEmpty { return .other(found.joined(separator: ",")) }
