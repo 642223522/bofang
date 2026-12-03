@@ -17,6 +17,10 @@ enum MP4MoovParser {
     /// 返回 nil = 头里没找到 moov（moov 在文件尾但 fileLength 未知、或头不够长、
     /// 或 box 尺寸异常）——调用方只留头，不阻塞起播。
     static func moovRange(in head: Data, fileLength: Int? = nil) -> Range<Int>? {
+        // Data 下标切片的 startIndex 可能非 0（切片保留原索引基）；本文件
+        // 全按 0 起算，非 0 时先拷一份归零（平时零拷贝——调用方目前传的都
+        // 是 subdata/新取的 Data，startIndex 恒为 0）。
+        let head = head.startIndex == 0 ? head : Data(head)
         var offset = 0
         // 最后见到的有限 mdat 的末尾（walk 到头尾时 moov 就从这里开始）。
         // F9：只在 mdat 时更新、moof 时清掉；free/skip/wide/meta 等填充/
@@ -72,6 +76,8 @@ enum MP4MoovParser {
     /// 类型是 moov 且尺寸合法（≥8 且 ≤ data.count）时只留前 size 字节；
     /// 否则原样返回（调用方再解析，失败即无 moov 信息）。
     static func trimmedMoovBox(_ data: Data) -> Data {
+        // 同 moovRange：非 0 起始的切片先归零（见上）。
+        let data = data.startIndex == 0 ? data : Data(data)
         guard data.count >= 8,
               boxType(data, at: 0) == "moov",
               let size = u32(data, at: 0),
@@ -79,11 +85,30 @@ enum MP4MoovParser {
         return data.subdata(in: 0..<Int(size))
     }
 
+    /// 文件头合理性检查（ChatGPT v5 P1-1，hev1 探针用）：首个 box 结构须合法——
+    /// size ≥ 8、type 为 4 个 ASCII 字母/数字、size 不超出已取到的字节数。
+    /// 挑战页/登录页/错误页（HTML 体，如 "<!DO"/"<htm"）首字节不是合法 box，
+    /// 直接判假；合法 MP4（ftyp/moov/free 开头）判真。
+    /// 边界：size==1（largesize）与 size==0（到文件尾）按假处理——64KB 头里
+    /// 首 box 若是这两种，探针多走一次 App 传输/回 unknown 即可，不回归；
+    /// 首 box 比已取字节还大的合法文件同样判假（只损失一次探针机会）。
+    static func looksLikeMP4Head(_ data: Data) -> Bool {
+        let data = data.startIndex == 0 ? data : Data(data)
+        guard data.count >= 8,
+              let size = u32(data, at: 0),
+              size >= 8, Int(size) <= data.count else { return false }
+        let type = boxType(data, at: 0)
+        guard type.count == 4 else { return false }
+        return type.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+    }
+
     /// Round 2：从完整 moov 字节读 mvhd 的 timescale/duration，算视频时长（秒）。
     /// 用于自适应取回窗口的媒体码率估计（码率 = 文件总长 / 时长）。mvhd 缺失、
     /// 版本不是 0/1、timescale 为 0 或 duration 为 0 时返回 nil（调用方按
     /// “码率未知”处理，只用吞吐量定窗口）。
     static func durationSeconds(in moov: Data) -> Double? {
+        // 同 moovRange：非 0 起始的切片先归零（见上）。
+        let moov = moov.startIndex == 0 ? moov : Data(moov)
         guard let mvhd = childBoxes(of: moov, range: 0..<moov.count, type: "mvhd").first,
               mvhd.count >= 4 else { return nil }
         let version = moov[mvhd.lowerBound]
@@ -138,14 +163,25 @@ enum MP4MoovParser {
     /// .unknown，不能拿另一条完整轨的 avc1/hvc1 当定论（截断的那条可能
     /// 就是 hev1）。明确非视频的轨（hdlr 完整且不是 vide）可安全忽略；
     /// 任一完整视频轨确认 hev1 可直接回 .hev1（软解通吃，不怕他轨是啥）。
+    /// 子 box 遍历完整性（ChatGPT v5 P1-2）：任一层遍历不完整（残缺头/非法 size/
+    /// 尾部余字节），未确认 hev1 时整体回 .unknown——后面可能藏着 hev1 轨。
+    /// 空 stsd 须 body 恰好 8 字节才算完整（ChatGPT v5 P2-2）。
     static func videoCodec(in moov: Data) -> MP4VideoCodec {
+        // 同 moovRange：非 0 起始的切片先归零（见上）。
+        let moov = moov.startIndex == 0 ? moov : Data(moov)
         // moov → trak（视频轨）→ mdia → minf → stbl → stsd。
         guard moov.count >= 8 else { return .unknown }
         var found: [String] = []
         // 有没有没法完整分类的轨（见上）。
         var uncertain = false
-        for trak in partialChildBoxes(of: moov, range: 8..<moov.count, type: "trak") {
-            guard let mdia = partialChildBoxes(of: moov, range: trak, type: "mdia").first else {
+        // 顶层遍历不完整（残缺头/非法 size/尾部余字节）：后面可能藏着 hev1 轨，
+        // 非 hev1 结论不可信（ChatGPT v5 P1-2）。已找到的轨仍照常看 hev1。
+        let (traks, traksComplete) = partialChildBoxes(of: moov, range: 8..<moov.count, type: "trak")
+        if !traksComplete { uncertain = true }
+        for trak in traks {
+            let (mdias, mdiasComplete) = partialChildBoxes(of: moov, range: trak, type: "mdia")
+            if !mdiasComplete { uncertain = true }
+            guard let mdia = mdias.first else {
                 uncertain = true
                 continue
             }
@@ -157,9 +193,21 @@ enum MP4MoovParser {
                 uncertain = true
                 continue
             }
-            guard let minf = partialChildBoxes(of: moov, range: mdia, type: "minf").first,
-                  let stbl = partialChildBoxes(of: moov, range: minf, type: "stbl").first,
-                  let stsd = partialChildBoxes(of: moov, range: stbl, type: "stsd").first else {
+            let (minfs, minfsComplete) = partialChildBoxes(of: moov, range: mdia, type: "minf")
+            if !minfsComplete { uncertain = true }
+            guard let minf = minfs.first else {
+                uncertain = true
+                continue
+            }
+            let (stbls, stblsComplete) = partialChildBoxes(of: moov, range: minf, type: "stbl")
+            if !stblsComplete { uncertain = true }
+            guard let stbl = stbls.first else {
+                uncertain = true
+                continue
+            }
+            let (stsds, stsdsComplete) = partialChildBoxes(of: moov, range: stbl, type: "stsd")
+            if !stsdsComplete { uncertain = true }
+            guard let stsd = stsds.first else {
                 uncertain = true
                 continue
             }
@@ -169,9 +217,13 @@ enum MP4MoovParser {
                 uncertain = true
                 continue
             }
-            // entry 数为 0：该轨已完整解析、无 sample entry——跳过该轨，
-            // 不算不确定（Gemini v4：空 stsd 不应把整文件拖成 unknown）。
-            if count == 0 { continue }
+            // entry 数为 0：body 恰好 8 字节（version/flags + entry_count）才算
+            // 完整空表，跳过该轨；带多余字节的“空表”是损坏结构（ChatGPT v5 P2-2）。
+            if count == 0 {
+                if stsd.count == 8 { continue }
+                uncertain = true
+                continue
+            }
             // entry 数上限：一个 entry 至少 8 字节，超了按损坏处理。
             guard count <= 1024 else {
                 uncertain = true
@@ -237,7 +289,14 @@ enum MP4MoovParser {
     /// - nil：hdlr 缺失或不完整（moov 截断/损坏）——未知，不认（ChatGPT 审 bug P1-2：
     ///   缺失 hdlr 不能当成视频轨的证据；探针宁可判 unknown 回 AVPlayer，也不误判）。
     private static func isVideoTrackPartial(_ data: Data, mdia: Range<Int>) -> Bool? {
-        guard let hdlr = partialChildBoxes(of: data, range: mdia, type: "hdlr").first else { return nil }
+        let (hdlrs, _) = partialChildBoxes(of: data, range: mdia, type: "hdlr")
+        // hdlr 找到即定论，不看遍历完整性（ChatGPT v5 P1-2 的完整性只管“藏着的
+        // 同类 box”：hdlr 在 mdia 开头，残缺只可能藏后面的 minf，不藏 hdlr 本身；
+        // 若残缺在 hdlr 之前，hdlr 根本找不到，走下面的 nil）。
+        // 注意：这里不能像 videoCodec 各层那样把不完整当不确定——头内 moov
+        // 截断时 minf 必然伸出缓冲，遍历恒不完整；一刀切会把正常截断头的
+        // 视频轨也判未知，hev1 再也探不到（v6 镜像 SOE-312 实测抓到的回归）。
+        guard let hdlr = hdlrs.first else { return nil }
         guard hdlr.count >= 12 else { return nil }
         let handler = String(bytes: data[(hdlr.lowerBound + 8)..<(hdlr.lowerBound + 12)], encoding: .ascii) ?? ""
         return handler == "vide"
@@ -248,7 +307,13 @@ enum MP4MoovParser {
     /// 孩子在 moov 超大时仍能被找到；尺寸异常/越界时停住，不 trap。
     /// 与 childBoxes 的区别：childBoxes 要求 box 完整落进范围（firstKeyframeRange
     /// 要完整表），这里只找 stsd，允许 box 伸出缓冲。
-    private static func partialChildBoxes(of data: Data, range: Range<Int>, type: String? = nil) -> [Range<Int>] {
+    /// 返回完整性（ChatGPT v5 P1-2）：complete 为真当且仅当子 box 恰好铺满
+    /// 整个范围（offset 走到 range.upperBound）。残缺头、非法 size、越界 box、
+    /// box 声明 end 伸出范围、尾部余字节都会让 complete 为假——调用方
+    /// （videoCodec）须把不完整遍历当不确定，不能拿已找到的轨当定论
+    /// （后面可能还藏着一条 hev1 轨）。缓冲截断同样算不完整：头内 moov
+    /// 没取全时 videoCodec 本来就会因 moov 门限走补取，不回归。
+    private static func partialChildBoxes(of data: Data, range: Range<Int>, type: String? = nil) -> (boxes: [Range<Int>], complete: Bool) {
         var out: [Range<Int>] = []
         var offset = range.lowerBound
         while offset + 8 <= range.upperBound, offset + 8 <= data.count {
@@ -278,7 +343,7 @@ enum MP4MoovParser {
             // 声明 end 伸出缓冲时，循环条件会停住。
             offset = end.partialValue
         }
-        return out
+        return (out, offset == range.upperBound)
     }
 
     /// 尾部后缀里的 moov box 定位（MP4 修复 H1 回退：head walk 推不出
@@ -290,6 +355,8 @@ enum MP4MoovParser {
     /// 媒体数据里偶然撞上 "moov" 四字节时，尺寸校验挡不掉的余量由它挡；
     /// 假候选一旦接受会停掉 4MB→8MB 的渐进、还会把假 range 推进缓存。
     static func moovRangeFromTailSuffix(_ suffix: Data, suffixStart: Int, fileLength: Int) -> Range<Int>? {
+        // 同 moovRange：非 0 起始的切片先归零（见上）。
+        let suffix = suffix.startIndex == 0 ? suffix : Data(suffix)
         guard suffix.count >= 8, suffixStart >= 0, fileLength > suffixStart else { return nil }
         // "moov" 类型字段至少从偏移 4 起（前面 4 字节是 box 尺寸）。
         var q = 4
@@ -338,6 +405,8 @@ enum MP4MoovParser {
     /// 返回 nil = 解析失败（无视频轨/无 stbl/表损坏）——调用方只预取 moov，
     /// 不阻塞起播。无 stss 的轨全是关键帧，取第 1 个样本。
     static func firstKeyframeRange(in moov: Data, fileLength: Int? = nil) -> Range<Int>? {
+        // 同 moovRange：非 0 起始的切片先归零（见上）。
+        let moov = moov.startIndex == 0 ? moov : Data(moov)
         // moov 不足 8 字节时 8..<moov.count 会 trap——先挡掉。
         guard moov.count >= 8 else { return nil }
         // moov → trak（视频轨）→ mdia → minf → stbl。

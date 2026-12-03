@@ -180,25 +180,40 @@ enum HEV1Probe {
     /// Range 响应校验不过（ChatGPT 审 bug P1-1、终审 P1-2）。
     /// 每次取回的预算 = deadline 剩余时间（不是固定的 2 秒），两次取回共享总预算；
     /// 预算不设下限（ChatGPT 终审 P1-3：0.1 秒下限会超死线）。
-    /// 路由（ChatGPT 终审 P1-4 + v3 P2 + v4 P1）：平时走自己的有界直连（到量即停）；host 已知
+    /// 路由（ChatGPT 终审 P1-4 + v3 P2 + v4 P1 + v5 P1-1）：平时走自己的有界直连（到量即停）；host 已知
     /// 直连不可靠（强制 host / 熔断）时直接走 App 传输；直连没拿到可用字节时，
     /// 无论状态是 200/206 还是错误/无响应头，剩余预算内再走一次 App 传输兜底
     /// （状态不证明拿到了可用字节：200 可能是挑战页，206 可能是错 Range）。
+    /// v5 P1-1：光“有数据”还不够——offset == 0 的取回须过 looksLikeMP4Head
+    /// 才是可用数据（200 挑战页/登录页也有非空体）；不过就当没拿到，走兜底。
     /// 三种情况失败都是 fail open（回 nil → AVPlayer），不回归。
     private static func fetchRange(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> Data? {
         guard offset >= 0, length > 0 else { return nil }
         guard deadline - ContinuousClock.now > .zero else { return nil }
         // 已知直连不可靠的 host：直接走 App 传输，不浪费直连。
         if DiagnosticHTTPClient.shared.needsAppTransport(host: url.host) {
-            return await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+            let data = await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+            return validatedHead(data, offset: offset)
         }
         let direct = await fetchRangeDirect(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
-        if let data = direct.data { return data }
+        if let data = validatedHead(direct.data, offset: offset) { return data }
         // 直连没拿到可用字节就一律走一次 App 传输兜底（ChatGPT v4 P1）：
         // 状态 200/206 不证明拿到了可用字节——可能是挑战页、错 Range、
         // 空体或 Range 校验不过；DoH/强制传输/代理可能走得通。
         // 剩余预算内只试一次，失败即 fail open。
-        return await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+        let viaApp = await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
+        return validatedHead(viaApp, offset: offset)
+    }
+
+    /// 取回数据的最后一道内容门（ChatGPT v5 P1-1）：offset == 0 的取回，
+    /// 首个 box 结构须像 MP4（ftyp/moov/free 等）才算可用数据；挑战页/
+    /// 登录页/错误页（HTML 体）直接判不可用，调用方走 App 传输兜底。
+    /// offset > 0 的补取是 moov 续段、不是 box 开头，不验。
+    /// 206 也要验：Content-Range 合法只证明区间对，不证明体是目标文件。
+    private static func validatedHead(_ data: Data?, offset: Int) -> Data? {
+        guard let data else { return nil }
+        if offset == 0, !MP4MoovParser.looksLikeMP4Head(data) { return nil }
+        return data
     }
 
     /// 有界直连：delegate 版 data task，到量即 cancel；data(for:) 会把整响应
