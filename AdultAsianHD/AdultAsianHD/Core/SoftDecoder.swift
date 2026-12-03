@@ -39,7 +39,12 @@ enum SoftDecoderSupport {
     ///   Cookie）。Referer / User-Agent 走 KSOptions 的专用属性（FFmpeg 的
     ///   http 层认它们）；其余头（含 Cookie）走 appendHeader 透传给 FFmpeg。
     /// - startPlayTime：同片切线时的续播点（秒）；新片/新一集为 0，从 0:00 起。
-    static func makeOptions(headers: [String: String]?, startPlayTime: TimeInterval) -> KSOptions {
+    /// - forceSoftwareDecode：hev1 线强制纯软解（hardwareDecode=false）。
+    ///   hev1 的参数集只在文件头 hvcC 里、无 in-band 参数集，VideoToolbox
+    ///   与 AVPlayer 同款黑屏（只播音频、不报错、不触发 KSPlayer 的硬解回退）；
+    ///   必须绕开 VideoToolbox、直走 FFmpeg 软解才出画面（Gemini 评审指出）。
+    ///   非 hev1 线不强制，仍硬解优先（省电）。
+    static func makeOptions(headers: [String: String]?, startPlayTime: TimeInterval, forceSoftwareDecode: Bool = false) -> KSOptions {
         configurePlayerTypes()
         let options = KSOptions()
         // 详情页点封面进来即播，不用用户再点一下（与原生 / hls.js 路一致）。
@@ -55,7 +60,9 @@ enum SoftDecoderSupport {
         options.startPlayTime = startPlayTime
         // 硬解优先（VideoToolbox）：能硬解的编码不烧 CPU；硬解不了的
         // FFmpeg 自动落回软解。这是软解路的发热取舍：只在必须时才纯软解。
-        options.hardwareDecode = true
+        // hev1 例外：VideoToolbox 对 hev1 是“静默黑屏、不报错”，不会触发
+        // 回退，必须直接关硬解、强制 FFmpeg 软解。
+        options.hardwareDecode = !forceSoftwareDecode
         // 不注册系统远程控制：不进 Now Playing / 不出灵动岛（与原生播放器
         // 一致；KSOptions 默认 registerRemoteControll=true，不关会挂媒体卡）。
         // 注意拼写：官方属性名就是 registerRemoteControll（双 l）。

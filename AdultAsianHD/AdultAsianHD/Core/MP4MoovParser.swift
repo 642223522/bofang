@@ -110,6 +110,109 @@ enum MP4MoovParser {
         return Double(duration) / Double(timescale)
     }
 
+    /// 视频编解码 sample entry 分类（hev1 探针用，MP4VideoCodec）。
+    /// 读 moov 里全部视频轨的 stsd sample entry 类型：任一视频 entry 是
+    /// hev1 即判 hev1（保守——多 entry 时只查第一个会漏，见 ChatGPT/Gemini
+    /// 评审）；全是 hvc1 判 hvc1，全是 avc1 判 avc1；其它组合判 other；
+    /// 解析不出（无视频轨/无 stsd/表损坏）判 unknown（调用方按“没探到”
+    /// 处理，回现有路由）。纯函数、无网络；stsd 提取与 stsz/stco 有无
+    /// 无关（fMP4 的 stsd 仍在）；encv 不当 hev1（它是加密 entry，类型
+    /// 本身不是编解码，判 other 让调用方按现有路由走）。
+    enum MP4VideoCodec: Equatable {
+        case avc1
+        case hvc1
+        case hev1
+        case other(String)
+        case unknown
+    }
+
+    /// moov 里全部视频轨的 stsd sample entry 分类（见 MP4VideoCodec）。
+    /// 用 partialChildBoxes 走（moov 可能只取了一段——stsd 靠前时不必取
+    /// 完整 moov；box 伸出缓冲时 body 按缓冲截断，仍能找到靠前的孩子）。
+    static func videoCodec(in moov: Data) -> MP4VideoCodec {
+        // moov → trak（视频轨）→ mdia → minf → stbl → stsd。
+        guard moov.count >= 8 else { return .unknown }
+        var found: [String] = []
+        for trak in partialChildBoxes(of: moov, range: 8..<moov.count, type: "trak") {
+            guard let mdia = partialChildBoxes(of: moov, range: trak, type: "mdia").first else { continue }
+            guard isVideoTrackPartial(moov, mdia: mdia) else { continue }
+            guard let minf = partialChildBoxes(of: moov, range: mdia, type: "minf").first,
+                  let stbl = partialChildBoxes(of: moov, range: minf, type: "stbl").first,
+                  let stsd = partialChildBoxes(of: moov, range: stbl, type: "stsd").first else { continue }
+            // stsd body：version/flags(4) + entry_count(4) + entries。
+            guard stsd.count >= 8,
+                  let count = u32(moov, at: stsd.lowerBound + 4) else { continue }
+            // entry 数上限：一个 entry 至少 8 字节，超了按损坏处理。
+            guard count > 0, count <= 1024 else { continue }
+            var offset = stsd.lowerBound + 8
+            let bodyEnd = stsd.upperBound
+            for _ in 0..<Int(count) {
+                // entry 头：size(4) + type(4)。
+                guard offset + 8 <= bodyEnd, offset + 8 <= moov.count,
+                      let size = u32(moov, at: offset), size >= 8 else { break }
+                let type = boxType(moov, at: offset)
+                guard !type.isEmpty else { break }
+                found.append(type)
+                // checked 前进：size 是 u32，offset + size 可能溢出。
+                let next = offset.addingReportingOverflow(Int(size))
+                guard !next.overflow, next.partialValue > offset, next.partialValue <= bodyEnd else { break }
+                offset = next.partialValue
+            }
+        }
+        if found.contains("hev1") { return .hev1 }
+        if !found.isEmpty, found.allSatisfy({ $0 == "hvc1" }) { return .hvc1 }
+        if !found.isEmpty, found.allSatisfy({ $0 == "avc1" }) { return .avc1 }
+        if !found.isEmpty { return .other(found.joined(separator: ",")) }
+        return .unknown
+    }
+
+    /// 该 trak 是不是视频轨（partial 版）：mdia 下 hdlr 的 handler_type == "vide"。
+    /// hdlr 缺失时认这条轨（与 isVideoTrack 同款；stsd 解析失败会再挡一次）。
+    private static func isVideoTrackPartial(_ data: Data, mdia: Range<Int>) -> Bool {
+        guard let hdlr = partialChildBoxes(of: data, range: mdia, type: "hdlr").first else { return true }
+        guard hdlr.count >= 12 else { return false }
+        let handler = String(bytes: data[(hdlr.lowerBound + 8)..<(hdlr.lowerBound + 12)], encoding: .ascii) ?? ""
+        return handler == "vide"
+    }
+
+    /// 部分数据里的直接子 box（moov 可能只取了一段）：容器 box 的 body
+    /// 按缓冲与范围末尾截断（不要求 box 完整落进缓冲），让 stsd 这类靠前的
+    /// 孩子在 moov 超大时仍能被找到；尺寸异常/越界时停住，不 trap。
+    /// 与 childBoxes 的区别：childBoxes 要求 box 完整落进范围（firstKeyframeRange
+    /// 要完整表），这里只找 stsd，允许 box 伸出缓冲。
+    private static func partialChildBoxes(of data: Data, range: Range<Int>, type: String? = nil) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var offset = range.lowerBound
+        while offset + 8 <= range.upperBound, offset + 8 <= data.count {
+            var size = Int(u32(data, at: offset) ?? 0)
+            var headerSize = 8
+            if size == 1 {
+                guard let large = u64(data, at: offset + 8),
+                      large <= UInt64(Int.max),
+                      offset + 16 <= range.upperBound else { break }
+                size = Int(large)
+                headerSize = 16
+            } else if size == 0 {
+                size = range.upperBound - offset
+            }
+            guard size >= headerSize else { break }
+            let end = offset.addingReportingOverflow(size)
+            guard !end.overflow else { break }
+            // body 按缓冲与范围末尾截断（box 可伸出缓冲，body 只取已有的部分）。
+            let bodyEnd = min(min(end.partialValue, data.count), range.upperBound)
+            let bodyStart = offset + headerSize
+            guard bodyEnd >= bodyStart else { break }
+            let t = boxType(data, at: offset)
+            if type == nil || t == type {
+                out.append(bodyStart..<bodyEnd)
+            }
+            // 下一个 box 从声明的 end 起（不是截断的 bodyEnd）——
+            // 声明 end 伸出缓冲时，循环条件会停住。
+            offset = end.partialValue
+        }
+        return out
+    }
+
     /// 尾部后缀里的 moov box 定位（MP4 修复 H1 回退：head walk 推不出
     /// range 时用——mdat size==0 / 多 mdat / fMP4 / 非法边界）。
     /// suffix: 文件尾一段字节；suffixStart: 它在文件里的起始偏移；

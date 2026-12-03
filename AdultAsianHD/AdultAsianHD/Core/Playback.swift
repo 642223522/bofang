@@ -465,6 +465,9 @@ final class PlayerViewModel: ObservableObject {
     /// 同一条线只回退有限次（见 triedEngineFallbacks），不循环。
     /// 手动切线/点播时清掉该 URL 的覆盖，重新按路由表定。
     private var engineOverrides: [String: PlayerEngine] = [:]
+    /// 最近一次 switchLine 点的线 URL：switchLine 的 hev1 探针是异步的，
+    /// 用户连点两条线时，过期探针回来不许把旧线路由进来（只认最新点的线）。
+    private var latestSwitchLineURL: String?
     /// 已试过的引擎回退（"URL|引擎"）：同一条线同一引擎只回退一次。
     private var triedEngineFallbacks: Set<String> = []
     /// 因过期/一次性 token 失败的 URL：不再自动重试同一条线（只认手动点播）。
@@ -915,6 +918,14 @@ final class PlayerViewModel: ObservableObject {
     /// 该线路实际走的引擎：有强制覆盖（回退/升级）用覆盖；否则先查路线记忆
     /// （同一模块+host+模板+hint 之前走通过的起手路线），没有才走路由表。
     private func engine(for line: PlayLine) -> PlayerEngine {
+        // hev1 缓存：已探过 hev1 的线直接走软解（全部 routeLine 调用点生效，
+        // 含失败恢复切线；缓存只存确定性结果，未探到/过期时不干预）。
+        if PlaybackCapabilities.hasSoftwareDecoder,
+           engineOverrides[line.url] == nil,
+           let cached = HEV1Probe.cachedCodec(for: line.url, headers: interceptedHeaders(for: line)),
+           cached == .hev1 {
+            return .softDecoder
+        }
         // round #37 第 3 项补丁：旧覆盖可能是在修法前记的 .hlsjs；带头/签名/Referer
         // 的线不能进 hls.js，覆盖也要按新规则重判（与下面路线记忆的守卫同一口径，
         // 其它覆盖照常用）。
@@ -947,6 +958,54 @@ final class PlayerViewModel: ObservableObject {
         engineOverrides.removeValue(forKey: url)
         triedEngineFallbacks = triedEngineFallbacks.filter { !$0.hasPrefix(url + "|") }
         expiredTokenURLs.remove(url)
+    }
+
+    /// 后台预热 hev1 探针：线路表里直链 MP4 线的编解码先在后台探好进缓存，
+    /// 失败恢复切线（markFailed → 下一条备线）时 engine(for:) 同步查缓存即走软解，
+    /// 不用等探针。只填缓存，不改 engineOverrides、不挡起播；头用播放同款。
+    private func warmHEV1Cache(for lines: [PlayLine]) {
+        guard PlaybackCapabilities.hasSoftwareDecoder else { return }
+        let targets: [(String, [String: String])] = lines.compactMap { line in
+            guard let url = URL(string: line.url),
+                  url.scheme == "http" || url.scheme == "https" else { return nil }
+            let ext = url.pathExtension.lowercased()
+            let lower = line.url.lowercased()
+            guard ext == "mp4" || lower.contains(".mp4") else { return nil }
+            return (line.url, interceptedHeaders(for: line))
+        }
+        guard !targets.isEmpty else { return }
+        Task.detached(priority: .background) {
+            await withTaskGroup(of: Void.self) { group in
+                for (urlString, headers) in targets {
+                    group.addTask {
+                        _ = await HEV1Probe.codec(for: urlString, headers: headers)
+                    }
+                }
+            }
+        }
+    }
+
+    /// hev1 探针：AVPlayer 方向的直链 MP4 在路由前先探编解码；确认 hev1 且有软解时
+    /// 置 engineOverrides，routeLine 经 engine(for:) 自动走软解（全部调用点生效，
+    /// 不用改 routeLine 本身）。探针带 generation 守卫与超时（fail open）；
+    /// 任何失败（超时/网络错/解析不出）都不改路由。只探 AVPlayer 方向的直链 MP4，
+    /// 不探已走软解/HLS/DASH 的线，不探已有覆盖的线。
+    private func probeHEV1IfNeeded(for line: PlayLine, generation: UUID) async {
+        guard PlaybackCapabilities.hasSoftwareDecoder else { return }
+        let normal = engine(for: line)
+        guard normal == .native || normal == .nativeIntercepted else { return }
+        guard let url = URL(string: line.url),
+              url.scheme == "http" || url.scheme == "https" else { return }
+        let ext = url.pathExtension.lowercased()
+        let lower = line.url.lowercased()
+        guard ext == "mp4" || lower.contains(".mp4") else { return }
+        // 已有覆盖（回退/升级记的）不盖——探针只补“还没定”的线。
+        guard engineOverrides[line.url] == nil else { return }
+        let codec = await HEV1Probe.codec(for: line.url, headers: interceptedHeaders(for: line))
+        // generation 守卫：探针回来时已切别的片/线，丢弃，不改覆盖。
+        guard playGeneration == generation else { return }
+        guard codec == .hev1 else { return }
+        engineOverrides[line.url] = .softDecoder
     }
 
     /// 该 URL 是否已试过某引擎的回退（防循环）。
@@ -1031,6 +1090,9 @@ final class PlayerViewModel: ObservableObject {
         failedURLs.remove(first.url)
         // 账本：这条线是播放时刻现铸的（密钥 403 后的重铸），stage 至少到 mint。
         ledgerRecastAtPlay = true
+        // hev1 探针：重铸出的新线（新 URL）先探编解码再路由。
+        await probeHEV1IfNeeded(for: first, generation: generation)
+        guard playGeneration == generation else { return false }
         routeLine(first)
         return true
     }
@@ -1140,6 +1202,10 @@ final class PlayerViewModel: ObservableObject {
             pendingRecastResumeSeconds = seconds
             pendingRecastLineURL = first.url
         }
+        // hev1 探针：重铸出的新线（新 URL）先探编解码再路由。
+        await probeHEV1IfNeeded(for: first, generation: generation)
+        guard playGeneration == generation,
+              currentURL?.absoluteString == failedURL else { return }
         routeLine(first)
     }
 
@@ -1460,7 +1526,12 @@ final class PlayerViewModel: ObservableObject {
                 }
                 if routeLine(fastLine) { return }
             }
-            if let first = resolved.first, routeLine(first) { return }
+            if let first = resolved.first {
+                // hev1 探针：先探编解码再路由（确认 hev1 切软解）。
+                await probeHEV1IfNeeded(for: first, generation: generation)
+                guard playGeneration == generation else { return }
+                if routeLine(first) { return }
+            }
             status = .failed("没有可用的播放线路")
             failureReason = "这个视频没有可用的播放线路"
             return
@@ -1511,21 +1582,29 @@ final class PlayerViewModel: ObservableObject {
                 return
             }
             guard let self else { return }
-            await MainActor.run {
+            // MainActor Task（不用 MainActor.run：本工具链的 MainActor.run 只有同步
+            // body 的重载，传 async 闭包编不过；Task { @MainActor } 可以 await 探针）。
+            await Task { @MainActor [weak self] in
+                guard let self else { return }
                 guard self.playGeneration == generation else { return } // 已播别的片，丢弃
                 var merged = self.lines
                 for line in backup where !line.url.isEmpty && !merged.contains(where: { $0.url == line.url }) {
                     merged.append(line)
                 }
                 self.lines = merged
+                // hev1 预热：备线里直链 MP4 的编解码先在后台探好进缓存，
+                // 失败恢复切线时 engine(for:) 同步查缓存即走软解，不用等探针。
+                self.warmHEV1Cache(for: merged)
                 // 备线到了：备线加载结束（markFailed 的暂缓判断从此不再等）。
                 self.isBackupLoading = false
                 // 按需发现（run #20）：后台解出的线若能认出种类，先暂定为首选线
                 //（竞速被推迟到首屏之后时，首点不因此慢；种子竞速跑完再覆盖它）。
                 host.noteTappedVideoDiscovery(lines: merged)
-                // 没快路径时，直接上第一条备线
+                // 没快路径时，直接上第一条备线（先探 hev1，确认才切软解）。
                 if self.currentURL == nil {
                     if let first = merged.first {
+                        await self.probeHEV1IfNeeded(for: first, generation: generation)
+                        guard self.playGeneration == generation else { return }
                         self.routeLine(first)
                     }
                     // 嵌入线已接手（正在解流，isResolvingEmbed=true，或墙后分支已把 URL
@@ -1566,6 +1645,9 @@ final class PlayerViewModel: ObservableObject {
                     // 比对不够（新报原因与旧原因文本完全相同时会误判为陈旧）。
                     let previousFailureRevision = self.terminalFailureRevision
                     let savedReason = self.deferredFailureReason
+                    // hev1 探针：先探编解码再路由（确认 hev1 切软解）。
+                    await self.probeHEV1IfNeeded(for: next, generation: generation)
+                    guard self.playGeneration == generation else { return }
                     if self.routeLine(next) {
                         self.deferredFailureReason = nil
                     } else if case .failed = self.status,
@@ -1591,7 +1673,7 @@ final class PlayerViewModel: ObservableObject {
                     self.status = .failed(deferred)
                     self.deferredFailureReason = nil
                 }
-            }
+            }.value
         }
     }
 
@@ -1605,7 +1687,19 @@ final class PlayerViewModel: ObservableObject {
         recastTask = nil
         failedURLs.remove(line.url) // 手动点的线允许重试：先清掉它的失败记录
         clearFallbackState(for: line.url) // 手动点也清掉回退/过期标记，重新按路由表定
-        routeLine(line)
+        // hev1 探针：AVPlayer 方向的直链 MP4 先探编解码再路由（确认 hev1 切软解）。
+        // switchLine 不换 generation（同片保进度），用 latestSwitchLineURL 防连点竞态：
+        // 探针回来时用户已点了更新的线，丢弃旧探针，不路由旧线。
+        latestSwitchLineURL = line.url
+        let generation = playGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await self.probeHEV1IfNeeded(for: line, generation: generation)
+            guard !Task.isCancelled else { return }
+            guard self.playGeneration == generation,
+                  self.latestSwitchLineURL == line.url else { return }
+            self.routeLine(line)
+        }
     }
 
     /// 直接播一条指定线路（分集点播用）：把这条线放进线路列表并切过去。
@@ -1684,9 +1778,21 @@ final class PlayerViewModel: ObservableObject {
             }
             return
         }
-        if !routeLine(line) {
-            failureReason = "这条线路的地址不对，播不了"
-            status = .failed("这条线路的地址不对，播不了")
+        // hev1 探针：AVPlayer 方向的直链 MP4 先探编解码再路由（确认 hev1 切软解）；
+        // 探针带超时且 fail open，任何失败都不挡起播。generation 守卫防过期探针写回。
+        // （playLine 是同步入口，探针放 Task 里跑；状态先置 .loading，路由在 Task 里接手。）
+        status = .loading
+        failureReason = nil
+        let generation = playGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await self.probeHEV1IfNeeded(for: line, generation: generation)
+            guard !Task.isCancelled else { return }
+            guard self.playGeneration == generation else { return }
+            if !self.routeLine(line) {
+                self.failureReason = "这条线路的地址不对，播不了"
+                self.status = .failed("这条线路的地址不对，播不了")
+            }
         }
     }
 
