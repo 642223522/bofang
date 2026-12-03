@@ -143,8 +143,12 @@ enum HEV1Probe {
         guard headMoovEnd > moovRange.lowerBound else { return .unknown }
         let headMoov = head.subdata(in: moovRange.lowerBound..<headMoovEnd)
         // ③ 头内能判即判（SOE-312 的 stsd 在头内 437 字节处，走这里）。
+        // 非 hev1 结论只有整条 moov 都在头里时才可信（ChatGPT v3 P1）：
+        // 头里一条完整 avc1 轨 + 伸出头的 moov 里还藏着 hev1 轨时，
+        // 直接返回 avc1 会漏判；hev1 确认可立即返回（软解通吃）。
         let headCodec = MP4MoovParser.videoCodec(in: headMoov)
-        if headCodec != .unknown { return headCodec }
+        if headCodec == .hev1 { return headCodec }
+        if headCodec != .unknown && moovRange.upperBound <= head.count { return headCodec }
         // ④ 头内判不出、moov 伸出头、且 moov 总量在上限内：一次有界补取剩余 moov 再判。
         guard moovRange.upperBound > head.count, moovRange.count <= moovFetchCap else { return .unknown }
         let remaining = moovRange.count - (head.count - moovRange.lowerBound)
@@ -155,7 +159,12 @@ enum HEV1Probe {
         var moovData = headMoov
         moovData.append(extra)
         guard moovData.count >= 8 else { return .unknown }
-        return MP4MoovParser.videoCodec(in: moovData)
+        // 补取后同样：只有整条 moov 到手才接受非 hev1 结论
+        // （服务器短给时 moovData 仍截断，判 unknown 不误判）。
+        let fullCodec = MP4MoovParser.videoCodec(in: moovData)
+        if fullCodec == .hev1 { return .hev1 }
+        if fullCodec != .unknown && moovData.count >= moovRange.count { return fullCodec }
+        return .unknown
     }
 
     /// 有界 Range 取回：只读到请求的 length 字节即停（服务器忽略 Range 回 200
@@ -163,10 +172,10 @@ enum HEV1Probe {
     /// Range 响应校验不过（ChatGPT 审 bug P1-1、终审 P1-2）。
     /// 每次取回的预算 = deadline 剩余时间（不是固定的 2 秒），两次取回共享总预算；
     /// 预算不设下限（ChatGPT 终审 P1-3：0.1 秒下限会超死线）。
-    /// 路由（ChatGPT 终审 P1-4）：平时走自己的有界直连（到量即停）；host 已知
-    /// 直连不可靠（强制 host / 熔断）时直接走 App 传输；直连连响应头都没拿到
-    /// （DNS/传输失败）时，剩余预算内再走一次 App 传输兜底。三种情况失败都
-    /// 是 fail open（回 nil → AVPlayer），不回归。
+    /// 路由（ChatGPT 终审 P1-4 + v3 P2）：平时走自己的有界直连（到量即停）；host 已知
+    /// 直连不可靠（强制 host / 熔断）时直接走 App 传输；直连失败时按状态决定：
+    /// 200/206（服务器正常应答）不重试，HTTP 错误或无响应头则剩余预算内再走
+    /// 一次 App 传输兜底。三种情况失败都是 fail open（回 nil → AVPlayer），不回归。
     private static func fetchRange(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> Data? {
         guard offset >= 0, length > 0 else { return nil }
         guard deadline - ContinuousClock.now > .zero else { return nil }
@@ -176,20 +185,22 @@ enum HEV1Probe {
         }
         let direct = await fetchRangeDirect(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
         if let data = direct.data { return data }
-        // 直连拿到了响应头（状态/校验失败、服务器问题）：传输本身是通的，
-        // 再走 App 传输也不会变好，不重试。
-        if direct.sawResponse { return nil }
-        // 直连连响应头都没拿到：DNS/传输层失败，剩余预算内走一次 App 传输兜底。
+        // 直连拿到了 200/206：传输本身通、服务器也正常应答——换传输不会更好，
+        // 不重试。其它状态（403/429/5xx 等）或根本没拿到响应头：App 传输
+        // （DoH/强制传输/代理）可能走得通，剩余预算内试一次（ChatGPT v3 P2）。
+        if let code = direct.statusCode, code == 200 || code == 206 { return nil }
+        // 直连连响应头都没拿到、或只拿到 HTTP 错误：DNS/传输层失败或对方拒了
+        // 直连，剩余预算内走一次 App 传输兜底。
         return await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
     }
 
     /// 有界直连：delegate 版 data task，到量即 cancel；data(for:) 会把整响应
-    /// 当内存下完，不能用。返回（数据，是否拿到过响应头）。
-    private static func fetchRangeDirect(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> (data: Data?, sawResponse: Bool) {
-        guard offset >= 0, length > 0 else { return (nil, false) }
+    /// 当内存下完，不能用。返回（数据，响应状态码——nil 表示没拿到响应头）。
+    private static func fetchRangeDirect(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> (data: Data?, statusCode: Int?) {
+        guard offset >= 0, length > 0 else { return (nil, nil) }
         // 剩余预算：死线已过直接失败，不发请求（不设下限，见 fetchRange）。
         let remaining = deadline - ContinuousClock.now
-        guard remaining > .zero else { return (nil, false) }
+        guard remaining > .zero else { return (nil, nil) }
         let budgetSeconds = remaining / .seconds(1)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -205,35 +216,72 @@ enum HEV1Probe {
         // 取消处理器：死线竞速取消本任务时停掉在途的 URLSession（P1-3）；
         // fetcher 未建好就被取消时不启动（见 continuation 里的 isCancelled 检查
         // 与 BoundedFetcher.start 里的 resume 前检查）。
-        final class FetcherBox: @unchecked Sendable { var fetcher: BoundedFetcher? }
+        /// 安装盒（ChatGPT v3 P1）：fetcher 安装与取消必须原子——
+        /// onCancel 与安装方跨线程读写同一个 var 是数据竞争，且取消先到时
+        /// 后安装的 fetcher 必须直接取消、不得 start。
+        final class FetcherBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fetcher: BoundedFetcher?
+            private var cancelled = false
+            /// 安装；已取消则立即取消该 fetcher 并返回 false（调用方不 start）。
+            @discardableResult
+            func install(_ f: BoundedFetcher) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if cancelled {
+                    f.cancel()
+                    return false
+                }
+                fetcher = f
+                return true
+            }
+            /// 取消已装的；未装则记下，稍后的 install 直接取消。
+            func cancel() {
+                lock.lock()
+                let f = fetcher
+                cancelled = true
+                lock.unlock()
+                f?.cancel()
+            }
+        }
         let box = FetcherBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
-                    continuation.resume(returning: (nil, false))
+                    continuation.resume(returning: (nil, nil))
                     return
                 }
-                let fetcher = BoundedFetcher(limit: length, expectedOffset: offset, resourceTimeout: budgetSeconds) { data, sawResponse in
-                    continuation.resume(returning: (data: data, sawResponse: sawResponse))
+                let fetcher = BoundedFetcher(limit: length, expectedOffset: offset, resourceTimeout: budgetSeconds) { data, statusCode in
+                    continuation.resume(returning: (data: data, statusCode: statusCode))
                 }
-                box.fetcher = fetcher
-                fetcher.start(request: request)
+                // 原子安装：取消已到时 install 内部直接取消 fetcher（其 finish
+                // 会恢复 continuation），这里不再 start。
+                if box.install(fetcher) {
+                    fetcher.start(request: request)
+                }
             }
         } onCancel: {
-            box.fetcher?.cancel()
+            box.cancel()
         }
     }
 
     /// App 传输路（DiagnosticHTTPClient.stream：DoH-first、强制传输、代理感知，
-    /// 与模块取流同一条路）。只在两类情况用：host 已知直连不可靠，或直连连
-    /// 响应头都没拿到。注意 stream() 的 URLSession 分支是缓冲的（收齐再成流，
-    /// 档位上限 4MB，超了直接抛错不回流）——Range 不被接受的大文件在那条分支
-    /// 上拿不到头几 KB；但那时本来也只能 fail open，不回归。DoH 分支是真流式，
-    /// 读到 length 字节即停。
+    /// 与模块取流同一条路）。只在两类情况用：host 已知直连不可靠，或直连失败
+    /// （无响应头或 HTTP 错误，见 fetchRange 的按状态策略）。注意 stream() 的
+    /// URLSession 分支是缓冲的（收齐再成流，档位上限 4MB，超了直接抛错不回流）
+    /// ——Range 不被接受的大文件在那条分支上拿不到头几 KB；但那时本来也只能
+    /// fail open，不回归。DoH 分支是真流式，读到 length 字节即停。
+    /// 取消传播已核实（ChatGPT v3 P1）：stream() 三路都响应取消——DoH/代理路
+    /// 经 driveConnection 的 withTaskCancellationHandler + NWConnection 同步取消，
+    /// URLSession 路经 runURLSessionOnce 的 RaceBox（onCancel 即取消底层任务），
+    /// 且三路各有自己的超时（≤ 剩余预算）；外层死线竞速取消时这里立即收敛，
+    /// 循环内每块还另有死线检查。
     private static func fetchRangeViaAppTransport(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> Data? {
         guard offset >= 0, length > 0 else { return nil }
         let remaining = deadline - ContinuousClock.now
         guard remaining > .zero else { return nil }
+        // 已取消就别发起 stream 请求（Gemini v3 终审小点；死线竞速本来也会在 2 秒处收敛）。
+        guard !Task.isCancelled else { return nil }
         let budgetSeconds = remaining / .seconds(1)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -253,6 +301,12 @@ enum HEV1Probe {
             var data = Data()
             data.reserveCapacity(min(length, 65536))
             for try await chunk in stream {
+                // 每块都显式验死线（ChatGPT v3 P1）：流挂起等下一块时，
+                // 外层竞速的取消会经 stream() 各分支传进来（DoH/代理路
+                // driveConnection 的 withTaskCancellationHandler + NWConnection
+                // 同步取消；URLSession 路 runURLSessionOnce 的 RaceBox），
+                // 这里再加一道死线检查，双保险。
+                guard ContinuousClock.now <= deadline else { return nil }
                 let take = min(chunk.count, length - data.count)
                 if take > 0 {
                     data.append(chunk[chunk.startIndex..<(chunk.startIndex + take)])
@@ -343,8 +397,13 @@ enum HEV1Probe {
         let total: Int?
         if totalPart == "*" {
             total = nil
+        } else if totalPart.isEmpty {
+            // 空 total 不是“未知”（ChatGPT v3 P2）："bytes 0-65535/" 必须拒，
+            // 不能当 * 用。
+            return nil
         } else {
-            total = Int(totalPart)
+            guard let t = Int(totalPart), t >= 0 else { return nil }
+            total = t
         }
         return (start: start, end: end, total: total)
     }
@@ -360,20 +419,21 @@ enum HEV1Probe {
         private let limit: Int
         private let expectedOffset: Int
         private let resourceTimeout: TimeInterval
-        private let completion: (Data?, Bool) -> Void
+        private let completion: (Data?, Int?) -> Void
         private var data = Data()
         private var statusCode: Int?
         private var contentRange: String?
         private var session: URLSession?
         private var task: URLSessionDataTask?
         private var finished = false
-        /// 是否拿到过 HTTP 响应头（任何状态都算——传输本身通了就不必再试 App 传输）。
-        private var sawResponse = false
+        /// 已取消标志（ChatGPT v3 P1）：start() 与 cancel() 在同一把锁内
+        /// 判定/置位，安装与取消原子。
+        private var cancelled = false
         /// 到量标志：收到 limit 字节后主动 cancel——这是唯一的“预期 cancel”，算成功。
         private var reachedLimit = false
         private let lock = NSLock()
 
-        init(limit: Int, expectedOffset: Int, resourceTimeout: TimeInterval, completion: @escaping (Data?, Bool) -> Void) {
+        init(limit: Int, expectedOffset: Int, resourceTimeout: TimeInterval, completion: @escaping (Data?, Int?) -> Void) {
             self.limit = limit
             self.expectedOffset = expectedOffset
             self.resourceTimeout = resourceTimeout
@@ -385,25 +445,38 @@ enum HEV1Probe {
             config.timeoutIntervalForRequest = resourceTimeout
             config.timeoutIntervalForResource = resourceTimeout
             let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-            self.session = session
             let task = session.dataTask(with: request)
+            // 安装与取消原子（ChatGPT v3 P1）：task/session 在锁内一次装好，
+            // 并在同一把锁内判定是否已取消/已完成——取消先赢就不 resume；
+            // 判定后才到的取消会取消已装好的 task，resume 一个已取消的任务
+            // 不发任何字节（URLSession 语义），只剩无害空转。
+            lock.lock()
+            self.session = session
             self.task = task
-            // 取消已到（死线竞速先取消了任务）就别 resume，白白再跑一个取回。
-            if Task.isCancelled {
+            if cancelled || finished || Task.isCancelled {
+                cancelled = true
+                lock.unlock()
                 finish(success: false)
                 return
             }
+            lock.unlock()
             task.resume()
         }
 
         /// 外部取消（死线竞速）：停掉任务与会话并完成回调（只完成一次，见 finish）。
         func cancel() {
+            lock.lock()
+            cancelled = true
+            let task = self.task
+            let session = self.session
+            lock.unlock()
             task?.cancel()
             session?.invalidateAndCancel()
             finish(success: false)
         }
 
-        /// 完成并回调：success 为 true 才回数据，否则回 nil。
+        /// 完成并回调：success 为 true 才回数据，否则回 nil，同时回响应状态码
+        /// （nil = 没拿到响应头；调用方按状态决定是否走 App 传输兜底）。
         /// 调用方：到量 cancel（reachedLimit）与正常结束（无错）传 true；
         /// 非 200/206、Range 校验不过、超时/断网/非预期 cancel 传 false。
         /// 回调与数据在锁内一次性取走（Gemini 终审：cancel/invalidate 放锁外
@@ -414,11 +487,13 @@ enum HEV1Probe {
             finished = true
             let cb = completion
             let payload = (success && !data.isEmpty) ? data : nil
-            let saw = sawResponse
+            let code = statusCode
+            let task = self.task
+            let session = self.session
             lock.unlock()
             task?.cancel()
             session?.invalidateAndCancel()
-            cb(payload, saw)
+            cb(payload, code)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -427,17 +502,23 @@ enum HEV1Probe {
                 finish(success: false)
                 return
             }
-            // 拿到响应头了（任何状态都算）——传输本身通了，直连失败也不必再试 App 传输。
-            sawResponse = true
-            statusCode = http.statusCode
-            // Content-Range 头（大小写不敏感地取）。
+            // 拿到响应头了（任何状态都记下状态码——调用方按状态决定
+            // 是否走 App 传输兜底；200/206 不重试，HTTP 错误才重试）。
+            // 状态写锁内（Gemini v3 终审：delegate 回调与外部 cancel() 跨线程读写
+            // 同一份状态是数据竞争；@unchecked Sendable 不兜底，必须全上锁）。
+            // 头扫描不碰共享状态，放锁外做，锁内只做一次写。
+            var rangeHeader: String?
             for (key, value) in http.allHeaderFields {
                 if let k = key as? String, k.lowercased() == "content-range",
                    let v = value as? String {
-                    contentRange = v
+                    rangeHeader = v
                     break
                 }
             }
+            lock.lock()
+            statusCode = http.statusCode
+            contentRange = rangeHeader
+            lock.unlock()
             // 只接受 200/206：其它 2xx（如 204）没有可用体，收到响应头就拒，
             // 不读体（Gemini 终审收紧；之前是 200...299，靠后校验才拒）。
             // offset > 0 时只接受 206（服务器忽略 Range 回 200 文件头必须拒）。
@@ -459,22 +540,25 @@ enum HEV1Probe {
             // 到量即停：只留前 limit 字节，多的丢掉并 cancel（预期 cancel）。
             // 到量时也要过 Range 校验（服务器忽略 Range 回 200 文件头时，
             // 截断到的数据是文件头、不是要的 moov 尾——ChatGPT 审 bug P1-1）。
+            // 读写 data/reachedLimit 全上锁（Gemini v3 终审）；finish 放锁外调，
+            // 它自己会再上锁取 finished/data，锁内调 finish 会死锁。
+            lock.lock()
             let remaining = limit - self.data.count
-            guard remaining > 0 else {
+            if remaining <= 0 {
+                lock.unlock()
                 task?.cancel()
                 finish(success: validateRangeResponse(truncated: true))
                 return
             }
             if data.count <= remaining {
                 self.data.append(data)
-                if self.data.count >= limit {
-                    reachedLimit = true
-                    task?.cancel()
-                    finish(success: validateRangeResponse(truncated: true))
-                }
             } else {
                 self.data.append(data.prefix(remaining))
-                reachedLimit = true
+            }
+            let reached = self.data.count >= limit
+            if reached { reachedLimit = true }
+            lock.unlock()
+            if reached {
                 task?.cancel()
                 finish(success: validateRangeResponse(truncated: true))
             }
@@ -487,7 +571,11 @@ enum HEV1Probe {
             // 部分数据不能当成功用（ChatGPT 审 bug P1-5）。
             // 注意：到量 cancel 时 error 是 NSURLErrorCancelled，但 reachedLimit 已为 true，
             // 走第一条，不会被误判为失败。
-            if reachedLimit {
+            // reachedLimit 锁内读（Gemini v3 终审：didComplete 与 didReceive data 跨回调读写）。
+            lock.lock()
+            let reached = reachedLimit
+            lock.unlock()
+            if reached {
                 finish(success: validateRangeResponse(truncated: true))
                 return
             }
@@ -502,13 +590,18 @@ enum HEV1Probe {
         }
 
         /// Range 响应校验：走共用的静态校验（见 HEV1Probe.validateRangeResponse，
-        /// 直连与 App 传输两路同一套规则）。
+        /// 直连与 App 传输两路同一套规则）。状态先锁内快照再验（Gemini v3 终审）。
         private func validateRangeResponse(truncated: Bool) -> Bool {
-            guard let statusCode else { return false }
+            lock.lock()
+            let code = statusCode
+            let range = contentRange
+            let count = data.count
+            lock.unlock()
+            guard let code else { return false }
             return HEV1Probe.validateRangeResponse(
-                statusCode: statusCode,
-                contentRange: contentRange.flatMap { HEV1Probe.parseContentRange($0) },
-                dataCount: data.count,
+                statusCode: code,
+                contentRange: range.flatMap { HEV1Probe.parseContentRange($0) },
+                dataCount: count,
                 expectedOffset: expectedOffset,
                 length: limit,
                 truncated: truncated)
