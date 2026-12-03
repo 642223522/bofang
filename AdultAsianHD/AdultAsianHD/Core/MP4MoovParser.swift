@@ -169,8 +169,11 @@ enum MP4MoovParser {
                 uncertain = true
                 continue
             }
+            // entry 数为 0：该轨已完整解析、无 sample entry——跳过该轨，
+            // 不算不确定（Gemini v4：空 stsd 不应把整文件拖成 unknown）。
+            if count == 0 { continue }
             // entry 数上限：一个 entry 至少 8 字节，超了按损坏处理。
-            guard count > 0, count <= 1024 else {
+            guard count <= 1024 else {
                 uncertain = true
                 continue
             }

@@ -18,9 +18,10 @@ enum HEV1Probe {
     private static let headLength = 65536
     /// moov 补取上限 512KB（ChatGPT/Gemini：256–512KB；超了判 unknown，不下整文件）。
     private static let moovFetchCap = 512 * 1024
-    /// 缓存：上限 64 条，TTL 10 分钟。
+    /// 缓存：上限 64 条，TTL 120 秒（ChatGPT v4 P2-5：短 TTL 界定过期风险窗口；
+    /// 同一详情页内的多次路由与失败恢复都在秒级，120 秒足够）。
     private static let cacheLimit = 64
-    private static let cacheTTLSeconds: TimeInterval = 600
+    private static let cacheTTLSeconds: TimeInterval = 120
 
     private struct CacheEntry {
         let codec: MP4MoovParser.MP4VideoCodec
@@ -95,11 +96,14 @@ enum HEV1Probe {
     /// 而播放器 buildLayer 拿到的是 currentHeaders（软解线走的是 Referer+UA 的
     /// 最小集，与 interceptedHeaders 不同）——键里含头会导致 buildLayer 查不到
     /// 探针存的结果，hev1 漏切软解、继续黑屏。只用 URL，两边永远对得上。
-    /// 显式策略（ChatGPT 终审 P2-5）：URL-only 是对“直链视频文件 URL”的策略，
-    /// 不是普遍假设——这类 URL 是带签名的短命文件地址，内容不随请求头协商；
-    /// 即便个别 URL 在 TTL（10 分钟）内换了内容，最坏也只是探针结论过期，
-    /// 回到探针出现之前的行为（AVPlayer），不会比没探针更差；探针结论只用来
-    /// 在同一条线上选 AVPlayer 还是软解，不会把结论用去别的线。
+    /// 显式策略（ChatGPT 终审 P2-5 + v4 P2-5）：URL-only 是对“直链视频文件 URL”的策略，
+    /// 不是普遍假设——这类 URL 是模块每次进详情页现取的、按视频签名的文件地址
+    /// （如 javquick 的 /watch?token= 回的轮换 .cfd 直链），同一 URL 字符串
+    /// 在这些站上不复用于不同内容；单飞共享（同 URL 并发共用首次调用者的任务）
+    /// 亦然。残余风险如实记下：若某站真在 TTL（120 秒）内换了同一 URL 的内容，
+    /// 过期 .hev1 会把非 HEV1 文件送进 KSPlayer 纯软解（能播、慢一点），
+    /// 过期 .avc1 会把 HEV1 文件送回 AVPlayer（原来的黑屏）；最坏是选错播放器，
+    /// 不会崩溃、不丢数据。TTL 即风险窗口上限。
     private static func cacheKey(urlString: String) -> String {
         let digest = SHA256.hash(data: Data(urlString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
@@ -118,7 +122,7 @@ enum HEV1Probe {
             }
             group.addTask {
                 if deadline > ContinuousClock.now {
-                    try? await Task.sleep(until: deadline, tolerance: .milliseconds(10))
+                    try? await Task.sleep(until: deadline, tolerance: .zero)
                 }
                 return .unknown
             }
@@ -147,6 +151,8 @@ enum HEV1Probe {
         // 头里一条完整 avc1 轨 + 伸出头的 moov 里还藏着 hev1 轨时，
         // 直接返回 avc1 会漏判；hev1 确认可立即返回（软解通吃）。
         let headCodec = MP4MoovParser.videoCodec(in: headMoov)
+        // 解析也可能跨过死线（ChatGPT v4 V3）：分类前再验一次死线。
+        guard ContinuousClock.now <= deadline else { return .unknown }
         if headCodec == .hev1 { return headCodec }
         if headCodec != .unknown && moovRange.upperBound <= head.count { return headCodec }
         // ④ 头内判不出、moov 伸出头、且 moov 总量在上限内：一次有界补取剩余 moov 再判。
@@ -162,6 +168,8 @@ enum HEV1Probe {
         // 补取后同样：只有整条 moov 到手才接受非 hev1 结论
         // （服务器短给时 moovData 仍截断，判 unknown 不误判）。
         let fullCodec = MP4MoovParser.videoCodec(in: moovData)
+        // 补取后分类前同样验死线（ChatGPT v4 V3）。
+        guard ContinuousClock.now <= deadline else { return .unknown }
         if fullCodec == .hev1 { return .hev1 }
         if fullCodec != .unknown && moovData.count >= moovRange.count { return fullCodec }
         return .unknown
@@ -172,10 +180,11 @@ enum HEV1Probe {
     /// Range 响应校验不过（ChatGPT 审 bug P1-1、终审 P1-2）。
     /// 每次取回的预算 = deadline 剩余时间（不是固定的 2 秒），两次取回共享总预算；
     /// 预算不设下限（ChatGPT 终审 P1-3：0.1 秒下限会超死线）。
-    /// 路由（ChatGPT 终审 P1-4 + v3 P2）：平时走自己的有界直连（到量即停）；host 已知
-    /// 直连不可靠（强制 host / 熔断）时直接走 App 传输；直连失败时按状态决定：
-    /// 200/206（服务器正常应答）不重试，HTTP 错误或无响应头则剩余预算内再走
-    /// 一次 App 传输兜底。三种情况失败都是 fail open（回 nil → AVPlayer），不回归。
+    /// 路由（ChatGPT 终审 P1-4 + v3 P2 + v4 P1）：平时走自己的有界直连（到量即停）；host 已知
+    /// 直连不可靠（强制 host / 熔断）时直接走 App 传输；直连没拿到可用字节时，
+    /// 无论状态是 200/206 还是错误/无响应头，剩余预算内再走一次 App 传输兜底
+    /// （状态不证明拿到了可用字节：200 可能是挑战页，206 可能是错 Range）。
+    /// 三种情况失败都是 fail open（回 nil → AVPlayer），不回归。
     private static func fetchRange(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> Data? {
         guard offset >= 0, length > 0 else { return nil }
         guard deadline - ContinuousClock.now > .zero else { return nil }
@@ -185,17 +194,17 @@ enum HEV1Probe {
         }
         let direct = await fetchRangeDirect(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
         if let data = direct.data { return data }
-        // 直连拿到了 200/206：传输本身通、服务器也正常应答——换传输不会更好，
-        // 不重试。其它状态（403/429/5xx 等）或根本没拿到响应头：App 传输
-        // （DoH/强制传输/代理）可能走得通，剩余预算内试一次（ChatGPT v3 P2）。
-        if let code = direct.statusCode, code == 200 || code == 206 { return nil }
-        // 直连连响应头都没拿到、或只拿到 HTTP 错误：DNS/传输层失败或对方拒了
-        // 直连，剩余预算内走一次 App 传输兜底。
+        // 直连没拿到可用字节就一律走一次 App 传输兜底（ChatGPT v4 P1）：
+        // 状态 200/206 不证明拿到了可用字节——可能是挑战页、错 Range、
+        // 空体或 Range 校验不过；DoH/强制传输/代理可能走得通。
+        // 剩余预算内只试一次，失败即 fail open。
         return await fetchRangeViaAppTransport(url: url, headers: headers, offset: offset, length: length, deadline: deadline)
     }
 
     /// 有界直连：delegate 版 data task，到量即 cancel；data(for:) 会把整响应
-    /// 当内存下完，不能用。返回（数据，响应状态码——nil 表示没拿到响应头）。
+    /// 当内存下完，不能用。返回（数据，响应状态码——nil 表示没拿到响应头；
+    /// 状态码目前调用方不用（只按有无可用数据决定是否兜底，ChatGPT v4 P1），
+    /// 保留供诊断）。
     private static func fetchRangeDirect(url: URL, headers: [String: String], offset: Int, length: Int, deadline: ContinuousClock.Instant) async -> (data: Data?, statusCode: Int?) {
         guard offset >= 0, length > 0 else { return (nil, nil) }
         // 剩余预算：死线已过直接失败，不发请求（不设下限，见 fetchRange）。
@@ -266,8 +275,8 @@ enum HEV1Probe {
     }
 
     /// App 传输路（DiagnosticHTTPClient.stream：DoH-first、强制传输、代理感知，
-    /// 与模块取流同一条路）。只在两类情况用：host 已知直连不可靠，或直连失败
-    /// （无响应头或 HTTP 错误，见 fetchRange 的按状态策略）。注意 stream() 的
+    /// 与模块取流同一条路）。只在两类情况用：host 已知直连不可靠，或直连没
+    /// 拿到可用字节（无论状态，见 fetchRange）。注意 stream() 的
     /// URLSession 分支是缓冲的（收齐再成流，档位上限 4MB，超了直接抛错不回流）
     /// ——Range 不被接受的大文件在那条分支上拿不到头几 KB；但那时本来也只能
     /// fail open，不回归。DoH 分支是真流式，读到 length 字节即停。
@@ -289,7 +298,10 @@ enum HEV1Probe {
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.setValue("bytes=\(offset)-\(offset + length - 1)", forHTTPHeaderField: "Range")
-        request.timeoutInterval = budgetSeconds
+        // 不设 request.timeoutInterval：stream() 有显式 timeout 参数时自己算
+        // totalDeadline = min(timeout, 30) 并覆盖 timeoutInterval（Gemini v4：
+        // 这里设了也会被 stream() 盖掉，是死代码）；死线由 timeout 参数 + 外层
+        // 竞速 + 各分支自己的超时三重兜底。
         do {
             let (response, stream) = try await DiagnosticHTTPClient.shared.stream(
                 for: request, source: "hev1-probe", timeout: budgetSeconds, tier: .playlist)
@@ -361,7 +373,13 @@ enum HEV1Probe {
         if let total = parsed.total {
             guard total > parsed.end else { return false }
         }
-        let claimedLength = parsed.end - parsed.start + 1
+        // 溢出安全（ChatGPT v4 P2）：服务端可控的 end 可能是 Int.max，
+        // end - start + 1 会 trap 崩溃；用 reporting-overflow 算，溢出即拒。
+        let difference = parsed.end.subtractingReportingOverflow(parsed.start)
+        guard !difference.overflow else { return false }
+        let lengthResult = difference.partialValue.addingReportingOverflow(1)
+        guard !lengthResult.overflow else { return false }
+        let claimedLength = lengthResult.partialValue
         guard claimedLength > 0 else { return false }
         if truncated {
             // 到量截断：声明范围至少覆盖整个请求长度。
@@ -476,7 +494,8 @@ enum HEV1Probe {
         }
 
         /// 完成并回调：success 为 true 才回数据，否则回 nil，同时回响应状态码
-        /// （nil = 没拿到响应头；调用方按状态决定是否走 App 传输兜底）。
+        /// （nil = 没拿到响应头；调用方按有无可用数据决定是否走 App 传输兜底，
+        /// 状态码只作诊断）。
         /// 调用方：到量 cancel（reachedLimit）与正常结束（无错）传 true；
         /// 非 200/206、Range 校验不过、超时/断网/非预期 cancel 传 false。
         /// 回调与数据在锁内一次性取走（Gemini 终审：cancel/invalidate 放锁外
@@ -502,8 +521,8 @@ enum HEV1Probe {
                 finish(success: false)
                 return
             }
-            // 拿到响应头了（任何状态都记下状态码——调用方按状态决定
-            // 是否走 App 传输兜底；200/206 不重试，HTTP 错误才重试）。
+            // 拿到响应头了（任何状态都记下状态码，供诊断；是否走 App 传输
+            // 兜底只看最终有没有可用数据，不看状态）。
             // 状态写锁内（Gemini v3 终审：delegate 回调与外部 cancel() 跨线程读写
             // 同一份状态是数据竞争；@unchecked Sendable 不兜底，必须全上锁）。
             // 头扫描不碰共享状态，放锁外做，锁内只做一次写。
