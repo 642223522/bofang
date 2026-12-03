@@ -489,6 +489,12 @@ enum HEV1Probe {
             if cancelled || finished || Task.isCancelled {
                 cancelled = true
                 lock.unlock()
+                // 取消先到：刚建的 session/task 还没 resume，但 finish 已因
+                // finished == true 直接返回、不会替我们清理——这里必须显式
+                // 取消，否则 session（delegate 是 self，self 又持有 session）
+                // 泄漏（ChatGPT v6 P2）。
+                task.cancel()
+                session.invalidateAndCancel()
                 finish(success: false)
                 return
             }
@@ -531,6 +537,14 @@ enum HEV1Probe {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            // 已完成后来到的响应头不再碰状态（ChatGPT v6 P2：迟到回调防护）。
+            lock.lock()
+            let done = finished
+            lock.unlock()
+            if done {
+                completionHandler(.cancel)
+                return
+            }
             guard let http = response as? HTTPURLResponse else {
                 completionHandler(.cancel)
                 finish(success: false)
@@ -577,6 +591,11 @@ enum HEV1Probe {
             // 读写 data/reachedLimit 全上锁（Gemini v3 终审）；finish 放锁外调，
             // 它自己会再上锁取 finished/data，锁内调 finish 会死锁。
             lock.lock()
+            // 已完成后来到的数据不再追加（ChatGPT v6 P2：迟到回调防护）。
+            if finished {
+                lock.unlock()
+                return
+            }
             let remaining = limit - self.data.count
             if remaining <= 0 {
                 lock.unlock()

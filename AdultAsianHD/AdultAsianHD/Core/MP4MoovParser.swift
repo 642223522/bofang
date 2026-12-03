@@ -28,7 +28,7 @@ enum MP4MoovParser {
         // （旧代码是“非 mdat 即清”，小 mdat + free + 卡在 64KB 边界的 moov
         // 头会把尾部候选丢掉。）
         var lastMdatEnd: Int?
-        while offset + 8 <= head.count {
+        while offset <= head.count, head.count - offset >= 8 {
             var size = Int(u32(head, at: offset) ?? 0)
             let type = boxType(head, at: offset)
             var headerSize = 8
@@ -85,6 +85,27 @@ enum MP4MoovParser {
         return data.subdata(in: 0..<Int(size))
     }
 
+    /// moov box 的 body 范围（去掉外层头）：普通 size → 8..<count；largesize
+    /// （size==1）→ 16..<count；size==0（到文件尾）→ 8..<count。
+    /// 输入须是含头的 moov box；不是 moov、头不完整、尺寸非法时返回 nil
+    /// （调用方按无 moov 信息处理）。
+    /// （ChatGPT v6 P2：videoCodec/firstKeyframeRange 原先写死从 8 开始，
+    /// largesize moov 的子 box 从 16 开始，从 8 读会把 largesize 尾巴当
+    /// box 头、hev1 漏判；durationSeconds 原先从 0 开始扫，第一个读到
+    /// 的就是外层 moov 自身、mvhd 永远找不到。）
+    private static func moovBodyRange(_ moov: Data) -> Range<Int>? {
+        guard moov.count >= 8, boxType(moov, at: 0) == "moov",
+              let size32 = u32(moov, at: 0) else { return nil }
+        if size32 == 1 {
+            guard moov.count >= 16,
+                  let large = u64(moov, at: 8),
+                  large >= 16, large <= UInt64(Int.max) else { return nil }
+            return 16..<moov.count
+        }
+        guard size32 == 0 || size32 >= 8 else { return nil }
+        return 8..<moov.count
+    }
+
     /// 文件头合理性检查（ChatGPT v5 P1-1，hev1 探针用）：首个 box 结构须合法——
     /// size ≥ 8、type 为 4 个 ASCII 字母/数字、size 不超出已取到的字节数。
     /// 挑战页/登录页/错误页（HTML 体，如 "<!DO"/"<htm"）首字节不是合法 box，
@@ -109,7 +130,8 @@ enum MP4MoovParser {
     static func durationSeconds(in moov: Data) -> Double? {
         // 同 moovRange：非 0 起始的切片先归零（见上）。
         let moov = moov.startIndex == 0 ? moov : Data(moov)
-        guard let mvhd = childBoxes(of: moov, range: 0..<moov.count, type: "mvhd").first,
+        guard let body = moovBodyRange(moov),
+              let mvhd = childBoxes(of: moov, range: body, type: "mvhd").first,
               mvhd.count >= 4 else { return nil }
         let version = moov[mvhd.lowerBound]
         let timescale: UInt64
@@ -170,13 +192,13 @@ enum MP4MoovParser {
         // 同 moovRange：非 0 起始的切片先归零（见上）。
         let moov = moov.startIndex == 0 ? moov : Data(moov)
         // moov → trak（视频轨）→ mdia → minf → stbl → stsd。
-        guard moov.count >= 8 else { return .unknown }
+        guard let body = moovBodyRange(moov) else { return .unknown }
         var found: [String] = []
         // 有没有没法完整分类的轨（见上）。
         var uncertain = false
         // 顶层遍历不完整（残缺头/非法 size/尾部余字节）：后面可能藏着 hev1 轨，
         // 非 hev1 结论不可信（ChatGPT v5 P1-2）。已找到的轨仍照常看 hev1。
-        let (traks, traksComplete) = partialChildBoxes(of: moov, range: 8..<moov.count, type: "trak")
+        let (traks, traksComplete) = partialChildBoxes(of: moov, range: body, type: "trak")
         if !traksComplete { uncertain = true }
         for trak in traks {
             let (mdias, mdiasComplete) = partialChildBoxes(of: moov, range: trak, type: "mdia")
@@ -257,12 +279,12 @@ enum MP4MoovParser {
         let bodyEnd = stsd.upperBound
         for _ in 0..<count {
             // entry 头：size(4) + type(4)；largesize（size==1）再读 u64。
-            guard offset + 8 <= bodyEnd, offset + 8 <= data.count,
+            guard offset <= bodyEnd, bodyEnd - offset >= 8, offset <= data.count, data.count - offset >= 8,
                   let size32 = u32(data, at: offset) else { return nil }
             var size = Int(size32)
             var headerSize = 8
             if size32 == 1 {
-                guard offset + 16 <= bodyEnd, offset + 16 <= data.count,
+                guard offset <= bodyEnd, bodyEnd - offset >= 16, offset <= data.count, data.count - offset >= 16,
                       let large = u64(data, at: offset + 8),
                       large >= 16, large <= UInt64(Int.max) else { return nil }
                 size = Int(large)
@@ -316,13 +338,13 @@ enum MP4MoovParser {
     private static func partialChildBoxes(of data: Data, range: Range<Int>, type: String? = nil) -> (boxes: [Range<Int>], complete: Bool) {
         var out: [Range<Int>] = []
         var offset = range.lowerBound
-        while offset + 8 <= range.upperBound, offset + 8 <= data.count {
+        while offset <= range.upperBound, range.upperBound - offset >= 8, offset <= data.count, data.count - offset >= 8 {
             var size = Int(u32(data, at: offset) ?? 0)
             var headerSize = 8
             if size == 1 {
                 guard let large = u64(data, at: offset + 8),
                       large <= UInt64(Int.max),
-                      offset + 16 <= range.upperBound else { break }
+                      range.upperBound - offset >= 16 else { break }
                 size = Int(large)
                 headerSize = 16
             } else if size == 0 {
@@ -360,7 +382,7 @@ enum MP4MoovParser {
         guard suffix.count >= 8, suffixStart >= 0, fileLength > suffixStart else { return nil }
         // "moov" 类型字段至少从偏移 4 起（前面 4 字节是 box 尺寸）。
         var q = 4
-        while q + 4 <= suffix.count {
+        while q <= suffix.count, suffix.count - q >= 4 {
             if boxType(suffix, at: q - 4) == "moov" {
                 let (boxStart, startOverflow) = suffixStart.addingReportingOverflow(q - 4)
                 guard !startOverflow else { return nil }
@@ -378,7 +400,7 @@ enum MP4MoovParser {
     /// largesize（size==1）读 u64 真实尺寸，不再按 1 字节算。
     private static func validatedMoovRange(_ suffix: Data, boxStart: Int, suffixStart: Int, fileLength: Int) -> Range<Int>? {
         let local = boxStart - suffixStart
-        guard local >= 0, local + 8 <= suffix.count else { return nil }
+        guard local >= 0, local <= suffix.count, suffix.count - local >= 8 else { return nil }
         var size = Int(u32(suffix, at: local) ?? 0)
         var headerSize = 8
         if size == 1 {
@@ -408,9 +430,9 @@ enum MP4MoovParser {
         // 同 moovRange：非 0 起始的切片先归零（见上）。
         let moov = moov.startIndex == 0 ? moov : Data(moov)
         // moov 不足 8 字节时 8..<moov.count 会 trap——先挡掉。
-        guard moov.count >= 8 else { return nil }
+        guard let body = moovBodyRange(moov) else { return nil }
         // moov → trak（视频轨）→ mdia → minf → stbl。
-        for trak in childBoxes(of: moov, range: 8..<moov.count, type: "trak") {
+        for trak in childBoxes(of: moov, range: body, type: "trak") {
             guard let mdia = childBoxes(of: moov, range: trak, type: "mdia").first else { continue }
             guard isVideoTrack(moov, mdia: mdia) else { continue }
             guard let minf = childBoxes(of: moov, range: mdia, type: "minf").first,
@@ -593,7 +615,7 @@ enum MP4MoovParser {
     private static func childBoxes(of data: Data, range: Range<Int>, type: String? = nil) -> [Range<Int>] {
         var out: [Range<Int>] = []
         var offset = range.lowerBound
-        while offset + 8 <= range.upperBound, offset + 8 <= data.count {
+        while offset <= range.upperBound, range.upperBound - offset >= 8, offset <= data.count, data.count - offset >= 8 {
             var size = Int(u32(data, at: offset) ?? 0)
             var headerSize = 8
             if size == 1 {
@@ -601,7 +623,7 @@ enum MP4MoovParser {
                 // offset + size 用 checked 加法。
                 guard let large = u64(data, at: offset + 8),
                       large <= UInt64(Int.max),
-                      offset + 16 <= range.upperBound else { break }
+                      range.upperBound - offset >= 16 else { break }
                 size = Int(large)
                 headerSize = 16
             } else if size == 0 {
@@ -623,13 +645,13 @@ enum MP4MoovParser {
     }
 
     private static func boxType(_ data: Data, at offset: Int) -> String {
-        guard offset + 8 <= data.count else { return "" }
+        guard offset >= 0, offset <= data.count, data.count - offset >= 8 else { return "" }
         return String(bytes: data[(offset + 4)..<(offset + 8)], encoding: .ascii) ?? ""
     }
 
     /// 大端读 4 字节（手动拼字节，不依赖对齐；越界返回 nil）。
     private static func u32(_ data: Data, at offset: Int) -> UInt32? {
-        guard offset >= 0, offset + 4 <= data.count else { return nil }
+        guard offset >= 0, offset <= data.count, data.count - offset >= 4 else { return nil }
         return (UInt32(data[offset]) << 24)
             | (UInt32(data[offset + 1]) << 16)
             | (UInt32(data[offset + 2]) << 8)
@@ -638,7 +660,7 @@ enum MP4MoovParser {
 
     /// 大端读 8 字节（手动拼字节，不依赖对齐；越界返回 nil）。
     private static func u64(_ data: Data, at offset: Int) -> UInt64? {
-        guard offset >= 0, offset + 8 <= data.count else { return nil }
+        guard offset >= 0, offset <= data.count, data.count - offset >= 8 else { return nil }
         var value: UInt64 = 0
         for i in 0..<8 {
             value = (value << 8) | UInt64(data[offset + i])
