@@ -84,3 +84,4 @@ targets:
       SWIFT_VERSION: "5.0"
       TARGETED_DEVICE_FAMILY: "1,2"
       CODE_SIGN_STYLE: Automatic
+# 1230 retrigger: runner acquisition failed on #152
