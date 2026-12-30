@@ -172,6 +172,14 @@ final class CustomPlayerController: ObservableObject {
     private var seekRebuildUsed = false
     private var seekKicked = false
     private var seekReverting = false
+    /// 新用户 seek 发起时 errorLog 已有条数（seek-404 修复轮）：终端失败
+    /// 判定只认这之后新增的事件——errorLog 是 item 生命周期内累积的，
+    /// 不设基线会把上一次 seek/起播的陈旧 403/404 算到这次 seek 头上
+    /// 误回退。用条数不用事件 date：条数是本文件已在用的 API
+    ///（captureProgressSnapshot 同款），不引入未验证的 AVFoundation 字段。
+    /// 重建换新 item 后 errorLog 从零累积、条数小于基线，判定侧把这种情况
+    /// 当“全部是新事件”处理（见 seekHasTerminalHTTPFailure）。
+    private var seekErrorLogBaselineCount = 0
     /// 死管道：快照信号（事件数/字节/缓冲）在阈值窗口内完全无变化（负证据专用；
     /// 有变化只说明管道还活着，绝不当 seek 进展——见 sampleSeekProgress）。
     private var seekDeadPipe = false
@@ -1405,6 +1413,8 @@ final class CustomPlayerController: ObservableObject {
             seekReverting = false
             seekDeadPipe = false
             seekCoveredSinceUptime = nil
+            // 终端失败判定基线：只认本次 seek 之后新增的 errorLog 事件。
+            seekErrorLogBaselineCount = player.currentItem?.errorLog()?.events.count ?? 0
             let current = player.currentTime()
             seekLastGoodSeconds = (current.isNumeric && current.seconds.isFinite) ? current.seconds : 0
         }
@@ -1575,8 +1585,9 @@ final class CustomPlayerController: ObservableObject {
     /// 放大器：首帧后几秒起播缓冲一直在旧播放点前方落袋，进展信号恒真，
     /// 看门狗永远走不到重建。缓冲信号现在只当负证据（死管道判定，见
     /// sampleSeekProgress），绝不当 seek 进展。
-    /// 顺序：暂停态作废 → 授权失败直接回退 → .seeking 阶段目标已覆盖且没踢过则
-    /// 轻踢一次 → 重建三条件（仅一次）→ 其余一律回退到上一个好位置。
+    /// 顺序：暂停态作废 → 终端 HTTP 失败（401/403/404/410）直接回退 →
+    /// .seeking 阶段目标已覆盖且没踢过则轻踢一次 → 重建三条件（仅一次）
+    /// → 其余一律回退到上一个好位置。
     private func advanceSeekRecovery(operation: UInt64, phase: SeekPhase, reason: String) {
         guard operation == seekGeneration,
               isSeekingInFlight,
@@ -1596,8 +1607,9 @@ final class CustomPlayerController: ObservableObject {
             return
         }
 
-        // 诊断先行：读 errorLog/accessLog，区分网络慢 vs 授权失败（Claude）。
-        // 授权失败（401/403）时重建同一条线只会再 403，直接回退。
+        // 诊断先行：读 errorLog/accessLog，区分网络慢 vs 终端失败（Claude）。
+        // 终端 HTTP 失败（401/403/404/410）时重建同一条线只会再撞一次，
+        // 直接回退（seek-404 修复轮：404 以前不进这分支、看门狗认不出）。
         #if DEBUG
         if let errorEvent = player.currentItem?.errorLog()?.events.last {
             print("[Seek] watchdog expired: errorLog domain=\(errorEvent.errorDomain ?? "") code=\(errorEvent.errorStatusCode) uri=\(errorEvent.uri ?? "")")
@@ -1606,7 +1618,7 @@ final class CustomPlayerController: ObservableObject {
             print("[Seek] watchdog expired: observedBitrate=\(Int(accessEvent.observedBitrate)) stalls=\(accessEvent.numberOfStalls)")
         }
         #endif
-        if seekHasAuthFailure() {
+        if seekHasTerminalHTTPFailure() {
             giveUpSeek()
             return
         }
@@ -1798,11 +1810,25 @@ final class CustomPlayerController: ObservableObject {
         return CMTime(seconds: max(0, s), preferredTimescale: 600)
     }
 
-    /// 看门狗到期时的诊断（Claude）：读 errorLog，区分网络慢 vs 授权失败。
-    /// 最近一条 errorLog 是 401/403 → 授权失败（重建同一条线只会再 403，直接回退）。
-    private func seekHasAuthFailure() -> Bool {
-        guard let code = player.currentItem?.errorLog()?.events.last?.errorStatusCode else { return false }
-        return code == 401 || code == 403
+    /// 本次 seek 是否撞上终端 HTTP 失败（seek-404 修复轮，原
+    /// seekHasAuthFailure 只认 401/403）：401/403 授权失败、404/410
+    /// 分片不存在/被门控（pornhub 分片无 Referer 回 404 即此类）——
+    /// 重建同一条线、重发同一目标都只会再撞一次，直接回退上一个好位置，
+    /// 不等看门狗把踢活/重建预算烧完。
+    /// 只认本次 seek 发起后新增的事件（seekErrorLogBaselineCount 基线）：
+    /// errorLog 在 item 生命周期内累积，陈旧事件不能算这次 seek 的账。
+    /// 当前条数小于基线 = item 已重建、errorLog 从零累积，现有事件全是
+    /// 本次 seek 操作内新增的，全部算数。新增事件里任一条是终端码即算
+    ///（AVPlayer 重试同一分片会逐条记、也可能在 404 后再记别的码，
+    /// 只看最后一条会漏）；误判代价只是回退到好位置（可再拖），不是
+    /// 切线/终端，所以“任一”比“最后一条”更合适。
+    private func seekHasTerminalHTTPFailure() -> Bool {
+        guard let events = player.currentItem?.errorLog()?.events, !events.isEmpty else { return false }
+        let startIndex = seekErrorLogBaselineCount <= events.count ? seekErrorLogBaselineCount : 0
+        return events[startIndex...].contains { event in
+            let code = event.errorStatusCode
+            return code == 401 || code == 403 || code == 404 || code == 410
+        }
     }
 
     /// Seek 终端失败：停看门狗、取消待处理 seek、停播、清意图，不再重试。
@@ -1968,9 +1994,11 @@ final class CustomPlayerController: ObservableObject {
     /// 注意：loadedTimeRanges/accessLog 只在分片完成时刷新，单个分片下载途中
     /// 纹丝不动——所以采样只能证明“有分片落袋”，不能证明“单片下载中”；
     /// 单片下载中的唯一保护是按实测网速算出的自适应预算，不是 2 秒采样。
-    /// 采样还做两件事（Claude）：① 目标持续已覆盖超 3 秒且 completion 不来
-    /// 就轻踢一次（只在 .seeking 阶段、只踢一次）；② 死管道判定——快照信号
-    /// 在阈值窗口内完全无变化才算管道死了（负证据专用）。
+    /// 采样还做三件事（Claude）：⓪ 终端 HTTP 失败（401/403/404/410）+
+    /// 真 stall 时提前回退，不等看门狗（seek-404 修复轮）；① 目标持续
+    /// 已覆盖超 3 秒且 completion 不来就轻踢一次（只在 .seeking 阶段、
+    /// 只踢一次）；② 死管道判定——快照信号在阈值窗口内完全无变化才算
+    /// 管道死了（负证据专用）。
     private func sampleSeekProgress(_ item: AVPlayerItem) {
         guard isSeekingInFlight, let phase = seekPhase else { return }
         guard seekAppIsActive else { return }
@@ -1981,6 +2009,23 @@ final class CustomPlayerController: ObservableObject {
             seekLastProgressUptime = now
         }
         seekPreviousProgressSnapshot = current
+
+        // ⓪ 终端 HTTP 失败提前回退（seek-404 修复轮）：本次 seek 新增
+        // errorLog 已有 401/403/404/410、目标未缓冲、且播放器确实在等
+        // 数据跟不上（F31 同款 stall 信号，防 AVPlayer 自己重试/切变体
+        // 救回的瞬态 404 被误回退）——不等 22–45 秒看门狗到期才决策，
+        // 2 秒采样当场回退上一个好位置。.waitingForReplacement 不走这里
+        //（重建 item 的失败由 failSeek 接管）；回退中不走（回退 seek 自己
+        // 的失败走 finishSeek/watchdog 原路）；暂停态不走（advanceSeekRecovery
+        // 的暂停作废规矩同款）。
+        if shouldPlay, !seekReverting, phase != .waitingForReplacement,
+           player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+           player.currentItem?.isPlaybackLikelyToKeepUp == false,
+           !isTimeBufferedNear(seekTarget),
+           seekHasTerminalHTTPFailure() {
+            giveUpSeek()
+            return
+        }
 
         // ① 目标已覆盖但 completion 迟迟不来：超过 3 秒就是播放器状态问题，
         // 轻踢一次（cancelPendingSeeks 后重发同一目标，不重建、不重置预算）。

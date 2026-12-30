@@ -3197,7 +3197,7 @@ final class EmbedWebViewController: UIViewController, WKNavigationDelegate, WKUI
         }
         // 第三层：CF 通过后删广告 DOM + video 打 playsinline（document-start，每秒再扫）。
         if adStrip {
-            let script = WKUserScript(source: AdStripScript.source(diagBadgeEnabled: UserDefaults.standard.bool(forKey: "xspDiagBadgeEnabled")), injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            let script = WKUserScript(source: AdStripScript.source(diagBadgeEnabled: XiaoShiPinEnv.defaults.bool(forKey: "xspDiagBadgeEnabled")), injectionTime: .atDocumentStart, forMainFrameOnly: false)
             config.userContentController.addUserScript(script)
         }
 

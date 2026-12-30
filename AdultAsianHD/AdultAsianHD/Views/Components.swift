@@ -19,15 +19,35 @@ enum CryptoImage {
     static let keyString = "f5d965df75336270"
     static let ivString = "97b60394abc2fbe1"
 
-    /// 一段字节是不是常见图片：只看文件头（JPEG/PNG/GIF/WebP）。
+    /// 一段字节是不是常见图片：只看文件头，不看 Content-Type
+    /// （图床常把真图回成 application/octet-stream，如 javhdstream 的
+    /// 封面是 WebP 字节冒充 .jpg + octet-stream，按字节认才不空白）。
+    /// 覆盖 UIImage 在 iOS 17 能解的格式：JPEG/PNG/GIF/WebP/BMP/TIFF
+    /// 与 ISO-BMFF 家族（AVIF/HEIC/HEIF，ftyp 盒 + 品牌名）。
+    /// 每种格式按自己的文件头长度判，不再一刀切要求 ≥12 字节。
     static func looksLikeImage(_ data: Data) -> Bool {
-        guard data.count >= 12 else { return false }
         let b = [UInt8](data.prefix(12))
-        if b[0] == 0xFF && b[1] == 0xD8 { return true } // JPEG
-        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return true } // PNG
-        if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 { return true } // GIF
-        if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
+        if b.count >= 2 && b[0] == 0xFF && b[1] == 0xD8 { return true } // JPEG
+        if b.count >= 4 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return true } // PNG
+        if b.count >= 3 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 { return true } // GIF
+        if b.count >= 12 && b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
             && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true } // WebP
+        if b.count >= 4 && ((b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00)
+            || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A)) { return true } // TIFF
+        // BMP 的 "BM" 只有 2 字节、太弱：再要求文件头里的小端总长
+        // 与实际字节数一致（部分图床写 0，此时不认，靠调用方的
+        // UIImage 直解兜底）。
+        if b.count >= 6 && b[0] == 0x42 && b[1] == 0x4D {
+            let declared = Int(b[2]) | (Int(b[3]) << 8) | (Int(b[4]) << 16) | (Int(b[5]) << 24)
+            if declared == data.count { return true }
+        }
+        // AVIF/HEIC/HEIF：偏移 4 处 "ftyp" + 偏移 8 处品牌名。
+        if b.count >= 12 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
+            let brand = String(bytes: b[8..<12], encoding: .ascii) ?? ""
+            if ["avif", "avis", "heic", "heix", "hevc", "hevx", "mif1", "mif2", "msf1"].contains(brand) {
+                return true
+            }
+        }
         return false
     }
 
@@ -79,16 +99,18 @@ enum CryptoImage {
         return Data(bytes)
     }
 
-    /// 解码一张封面字节：本身是图片直接用；不是图片就按黄果协议解密一次，
-    /// 解出来是图片就用；是海角 XOR 封面时再试单字节 XOR 0x88，
-    /// 解出来是图片就用；都不是返回 nil（调用方显示灰色占位）。
+    /// 解码一张封面字节：本身是图片直接用；是海角 XOR 封面时先试单字节
+    /// XOR 0x88（URL 已指明协议，别先拿黄果 AES 白解一遍——XOR 密文长度
+    /// 恰为 16 倍数时 CCCrypt 还要做填充校验，纯浪费，理论上也有极小概率
+    /// 解出假图头抢在真图前面）；其余按黄果协议 AES 解密一次。任一步解出
+    /// 的字节必须过 looksLikeImage 才算成功；都不是返回 nil（灰色占位）。
     static func decodeCover(_ data: Data, urlString: String? = nil) -> Data? {
         if looksLikeImage(data) { return data }
-        if let plain = decrypt(data), looksLikeImage(plain) { return plain }
         if let urlString, isXORCoverURL(urlString) {
             let xored = xorDecrypt88(data)
             if looksLikeImage(xored) { return xored }
         }
+        if let plain = decrypt(data), looksLikeImage(plain) { return plain }
         return nil
     }
 
@@ -129,7 +151,7 @@ final class CoverImageCache: @unchecked Sendable {
         memoryCache.countLimit = 200
         memoryCache.totalCostLimit = 40 * 1024 * 1024
 
-        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let cachesDir = XiaoShiPinEnv.cachesRoot
         self.diskDirectory = cachesDir.appendingPathComponent("CoverImageCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
 
@@ -272,18 +294,24 @@ final class CoverImageCache: @unchecked Sendable {
 
 /// 封面图：替代裸 AsyncImage。
 /// 优先读 CoverImageCache（内存 → 磁盘），都未命中才走专用低并发 URLSession 拉图（不和视频抢带宽）；
-/// 失败 0.5 秒后重试一次，拉到的字节过 CryptoImage.decodeCover（黄果 AES 密文、海角 XOR 0x88 密文自动解密）后同时写入内存与磁盘。
+/// 失败按类型重试（4xx/解码失败换无 Referer，5xx/网络错同 Referer 退避，见 load），
+/// 拉到的字节过 CryptoImage.decodeCover（黄果 AES 密文、海角 XOR 0x88 密文自动解密，
+/// Content-Type 不看、只认字节）后同时写入内存与磁盘；失败不写缓存。
 struct CoverImage: View {
     let urlString: String?
     @State private var image: UIImage?
 
     /// 封面专用会话：限每域 4 并发（不抢视频分片带宽）、关掉 URLCache 避免和 CoverImageCache 重复写盘。
+    /// 超时给 30/60 秒：慢图床单张 TTFB 就 ~1.5 秒（javhdstream 实测），
+    /// 一页 24 张在 4 并发下排 6 波，排队中的任务若按 15 秒掐断就整页
+    /// 后半空白且停在当前页不自愈；封面是异步占位、滑走即取消，
+    /// 等久一点只会晚填上、不会挡列表。
     private static let imageSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpMaximumConnectionsPerHost = 4
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
         config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }()
@@ -295,6 +323,53 @@ struct CoverImage: View {
         if host.contains("imgswipe.org") || host.contains("imgswipe.com") { return "https://onlybokep.cam/" }
         if host.isEmpty { return "https://huangguoai.com/" }
         return "https://\(host)/"
+    }
+
+    /// 容错解析模块给的封面 URL：模块漏 encodeURI 时 URL(string:) 遇
+    /// 空格/非 ASCII/{}| 等字符直接 nil、整张封面空白（模块侧教训的
+    /// 宿主兜底）。先修剪首尾空白、协议相对地址补 https:，原样能解
+    /// 且带 scheme+host 就用原样；否则逐字百分号编码非法字符，
+    /// 已有的 %XX 保留不动（防 %20 二次编码成 %2520），URL 结构字符
+    /// （:/?#[]@!$&'()*+,;=-._~）不编码。相对路径（无 host）救不了，
+    /// 返回 nil 显示占位——那是模块没给全地址，宿主无从猜站点域名。
+    static func coverURL(from urlString: String) -> URL? {
+        var trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("//") { trimmed = "https:" + trimmed }
+        if let url = URL(string: trimmed), url.scheme != nil, url.host != nil {
+            return url
+        }
+        // % 不在结构集里：合法 %XX 已在下面先行保留，剩下的野 % 编成 %25。
+        let structural = Set<Character>(":/?#[]@!$&'()*+,;=-._~")
+        var encoded = ""
+        encoded.reserveCapacity(trimmed.count)
+        let scalars = Array(trimmed.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            // 已有合法 %XX 原样保留
+            if scalar == "%", i + 2 < scalars.count,
+               CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains(scalars[i + 1]),
+               CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains(scalars[i + 2]) {
+                encoded.unicodeScalars.append(scalars[i])
+                encoded.unicodeScalars.append(scalars[i + 1])
+                encoded.unicodeScalars.append(scalars[i + 2])
+                i += 3
+                continue
+            }
+            if scalar.isASCII,
+               CharacterSet.alphanumerics.contains(scalar) || structural.contains(Character(scalar)) {
+                encoded.unicodeScalars.append(scalar)
+            } else {
+                for byte in String(scalar).utf8 {
+                    encoded += String(format: "%%%02X", byte)
+                }
+            }
+            i += 1
+        }
+        guard let url = URL(string: encoded), url.scheme != nil, url.host != nil else {
+            return nil
+        }
+        return url
     }
 
     var body: some View {
@@ -321,7 +396,7 @@ struct CoverImage: View {
 
     private func load() async {
         guard let urlString, !urlString.isEmpty,
-              let url = URL(string: urlString) else {
+              let url = Self.coverURL(from: urlString) else {
             image = nil
             return
         }
@@ -337,50 +412,83 @@ struct CoverImage: View {
             if !Task.isCancelled { image = cached }
             return
         }
-        // 3. 缓存均未命中：带 UA + Referer 拉图，禁用 HTTP/3 规避无节点 UDP 443 卡顿。
-        // 4xx（图不存在/没权限）直接放弃不重试；5xx/网络错 500ms 后重试一次。
+        // 3. 缓存均未命中：带 UA 拉图，禁用 HTTP/3 规避无节点 UDP 443 卡顿。
+        // Referer 先按 referer(for:) 给（黄果/onlybokep 有专配、同域图床
+        // 靠它）；但通用图床拿到的是编造的 https://<图床域名>/，既不是
+        // 站点 Referer 也不是空——不少 CDN 对陌生 Referer 回 403、对
+        // 无 Referer 放行（javhdstream 站方自己就给封面标
+        // referrerpolicy="no-referrer"），旧代码 4xx 直接放弃、整页
+        // 空白且不自愈。故 4xx（408/429 除外）或解码失败时去掉 Referer
+        // 再试一次；5xx/408/429/网络错是瞬时故障，同 Referer 退避重试
+        // 一次。最多 3 发、只在失败路径多发，成功路径仍是 1 发。
+        // 失败不写缓存（无负缓存），滑走滑回会重新拉。
         // 解码放 Task.detached（不占主线程），解完 preparingForDisplay 预渲染。
-        for attempt in 0..<2 {
+        var referer: String? = Self.referer(for: url)
+        var triedWithoutReferer = false
+        var transientRetried = false
+        for _ in 0..<3 {
             if Task.isCancelled { return }
             do {
-                var request = URLRequest(url: url, timeoutInterval: 15)
+                var request = URLRequest(url: url, timeoutInterval: 30)
                 request.assumesHTTP3Capable = false
                 request.setValue(NetConstants.iPhoneUserAgent, forHTTPHeaderField: "User-Agent")
-                request.setValue(Self.referer(for: url), forHTTPHeaderField: "Referer")
+                if let referer {
+                    request.setValue(referer, forHTTPHeaderField: "Referer")
+                }
                 let (data, response) = try await Self.imageSession.data(for: request)
                 if Task.isCancelled { return }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if (400..<500).contains(status) { return }
-                // 非 200（5xx/网络错的响应）：500ms 退避后再重试一次——
-                // 以前 continue 直接重发，等于无退避连打两下。
-                guard status == 200 else {
-                    if attempt == 0 {
-                        try? await Task.sleep(nanoseconds: 500_000_000)
+                // 2xx 全收（200/201/206 等）：Content-Type 一概不看，
+                // octet-stream 的真图靠字节签名 + UIImage 解码认。
+                if (200..<300).contains(status) {
+                    // 解密放后台：CryptoImage.decodeCover 是 AES 解密，.task 在主线程跑，
+                    // 原来直接调等于主线程解密；解完再预渲染（同一次 detached，少一次 hop）。
+                    let decodedImage = await Task.detached(priority: .userInitiated) { () -> (Data, UIImage)? in
+                        if let decoded = CryptoImage.decodeCover(data, urlString: urlString),
+                           let img = UIImage(data: decoded) {
+                            return (decoded, img.preparingForDisplay() ?? img)
+                        }
+                        // 签名表没覆盖的格式（新格式/怪文件头）直解兜底：
+                        // UIImage 真能解才算数，错误页/密文解不出图、
+                        // 不会误收；黄果 AES、海角 XOR 已在上面先走完。
+                        if let img = UIImage(data: data) {
+                            return (data, img.preparingForDisplay() ?? img)
+                        }
+                        return nil
+                    }.value
+                    if let (decoded, uiImage) = decodedImage {
+                        CoverImageCache.shared.store(uiImage, rawDecodedData: decoded, for: urlString)
+                        if !Task.isCancelled { image = uiImage }
+                        return
                     }
-                    continue
-                }
-                // 解密放后台：CryptoImage.decodeCover 是 AES 解密，.task 在主线程跑，
-                // 原来直接调等于主线程解密；解完再预渲染（同一次 detached，少一次 hop）。
-                let decodedImage = await Task.detached(priority: .userInitiated) { () -> (Data, UIImage)? in
-                    guard let decoded = CryptoImage.decodeCover(data, urlString: urlString),
-                          let img = UIImage(data: decoded) else { return nil }
-                    return (decoded, img.preparingForDisplay() ?? img)
-                }.value
-                guard let (decoded, uiImage) = decodedImage else {
-                    // 解码失败（非图片、解密失败）也要 500ms 退避再重试一次：
-                    // 以前 continue 直接重发，等于无退避连打两下。
-                    // 不直接退出：数据可能只是下载截断，加密封面（黄果）重试
-                    // 仍有机会拿到完整字节；退避后重试一次即可。
-                    if attempt == 0 {
+                    // 解码失败（挑战页/截断/密文）：还有无 Referer 一发就换
+                    // 着试（500ms 退避防连打），都试过就留占位。
+                    if !triedWithoutReferer {
+                        triedWithoutReferer = true
+                        referer = nil
                         try? await Task.sleep(nanoseconds: 500_000_000)
+                        continue
                     }
-                    continue
+                    return
                 }
-                CoverImageCache.shared.store(uiImage, rawDecodedData: decoded, for: urlString)
-                if !Task.isCancelled { image = uiImage }
-                return
+                if (400..<500).contains(status), status != 408, status != 429 {
+                    // 4xx：多半 Referer 门或图真不存在。没试过无 Referer
+                    // 就立刻换着试（确定性失败，退避没意义），试过就放弃。
+                    if !triedWithoutReferer {
+                        triedWithoutReferer = true
+                        referer = nil
+                        continue
+                    }
+                    return
+                }
+                // 5xx/408/429/非 HTTP 响应：瞬时故障，同 Referer 退避重试一次。
+                if transientRetried { return }
+                transientRetried = true
+                try? await Task.sleep(nanoseconds: 500_000_000)
             } catch {
-                if Task.isCancelled || attempt == 1 { return }
+                if Task.isCancelled { return }
+                if transientRetried { return }
+                transientRetried = true
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }

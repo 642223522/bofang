@@ -92,7 +92,7 @@ final class FavoritesStore: ObservableObject {
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: entriesKey),
+        guard let data = XiaoShiPinEnv.defaults.data(forKey: entriesKey),
               let decoded = try? JSONDecoder().decode([FavoriteEntry].self, from: data) else {
             entries = []
             favoriteKeys = []
@@ -103,9 +103,9 @@ final class FavoritesStore: ObservableObject {
     }
 
     private func save() {
-        UserDefaults.standard.set(entries.map(\.id), forKey: idsKey)
+        XiaoShiPinEnv.defaults.set(entries.map(\.id), forKey: idsKey)
         if let data = try? JSONEncoder().encode(entries) {
-            UserDefaults.standard.set(data, forKey: entriesKey)
+            XiaoShiPinEnv.defaults.set(data, forKey: entriesKey)
         }
     }
 }

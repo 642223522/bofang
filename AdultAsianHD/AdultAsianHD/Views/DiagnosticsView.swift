@@ -19,7 +19,7 @@ struct DiagnosticsView: View {
     /// run #23 (v13)：播放器诊断浮层开关。开着时下次播嵌页视频，画面左下角会
     /// 显示清理器的小字计数（扫描/跳过/各卡拦截数），方便看清哪张卡被哪个分类
     /// 器藏了、哪张漏了。默认关；只影响新打开的视频。
-    @AppStorage("xspDiagBadgeEnabled") private var diagBadgeEnabled = false
+    @AppStorage("xspDiagBadgeEnabled", store: XiaoShiPinEnv.defaults) private var diagBadgeEnabled = false
 
     var body: some View {
         WideContent {

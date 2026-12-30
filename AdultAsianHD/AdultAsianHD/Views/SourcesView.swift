@@ -42,7 +42,7 @@ struct SourcesView: View {
     @State private var giteeToken = ""
 
     /// 当前源 id（同步后首个源自动设为当前）。
-    @AppStorage("currentSourceId") private var currentSourceId = ""
+    @AppStorage("currentSourceId", store: XiaoShiPinEnv.defaults) private var currentSourceId = ""
 
     var body: some View {
         ZStack {
