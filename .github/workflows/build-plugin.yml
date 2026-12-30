@@ -1,0 +1,35 @@
+name: Build XiaoShiPin Plugin (fhgplugin)
+
+# 仓库布局假设：plugin/ 与 v2/ 同仓同级（project.yml 以 ../v2 引用源码）。
+# 产物未签名 .fhgplugin，导入缝合怪时宿主用同 Team 证书重签。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugin/**'
+      - 'AdultAsianHD/**'
+      - '.github/workflows/build-plugin.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 27.2
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s /Applications/Xcode_27.2.app || sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | tail -1)"
+          xcodebuild -version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build plugin
+        working-directory: plugin
+        run: ./scripts/build_plugin.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaoShiPinPlugin-fhgplugin
+          path: |
+            plugin/dist/XiaoShiPinPlugin.fhgplugin.zip
+          retention-days: 7
