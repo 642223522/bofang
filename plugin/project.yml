@@ -1,0 +1,57 @@
+# xcodegen 规格（小视频容器扩展插件）：由 xcodegen 在构建机生成 XiaoShiPinPlugin.xcodeproj。
+# 两 target：
+# - GnoixPluginKit：宿主契约层子集（Vendor/，MIT），仅供链接期取 swiftmodule；
+#   运行时由宿主 Frameworks/ 内嵌的同名 framework 提供，绝不打进插件包
+#   （打进去会被宿主私有依赖预载，出现两份 ModuleRegistry，注册进错的那份）。
+# - XiaoShiPinPlugin：插件本体 framework，源码 = v2 Core/Views + 根视图 + Plugin/ 入口，
+#   与独立 App 同一份源码（XiaoShiPinEnv 注入区分形态），不含 @main/Assets/Info.plist。
+name: XiaoShiPinPlugin
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  GnoixPluginKit:
+    type: framework
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Vendor/GnoixPluginKit
+        excludes:
+          - "LICENSE-PluginKit.txt"
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.kdt.livecontainer.GnoixPluginKit
+      PRODUCT_NAME: "$(TARGET_NAME)"
+      MARKETING_VERSION: "1.0.0"
+      CURRENT_PROJECT_VERSION: "1"
+      SWIFT_VERSION: "5.0"
+      TARGETED_DEVICE_FAMILY: "1,2"
+      # 与宿主构建对齐（ABI 脆弱点）：library evolution + Swift 5 模式
+      BUILD_LIBRARY_FOR_DISTRIBUTION: YES
+      DEFINES_MODULE: YES
+      SKIP_INSTALL: YES
+      CODE_SIGNING_ALLOWED: NO
+  XiaoShiPinPlugin:
+    type: framework
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Plugin
+      - path: ../AdultAsianHD/AdultAsianHD/Core
+      - path: ../AdultAsianHD/AdultAsianHD/Views
+      - path: ../AdultAsianHD/AdultAsianHD/App/XiaoShiPinRootView.swift
+    dependencies:
+      - target: GnoixPluginKit
+        embed: false
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.liudehen.xiaoshipin.plugin
+      PRODUCT_NAME: "$(TARGET_NAME)"
+      MARKETING_VERSION: "1.0.3"
+      CURRENT_PROJECT_VERSION: "4"
+      SWIFT_VERSION: "5.0"
+      TARGETED_DEVICE_FAMILY: "1,2"
+      DEFINES_MODULE: YES
+      SKIP_INSTALL: YES
+      CODE_SIGNING_ALLOWED: NO
+      # 运行时找宿主内嵌的 GnoixPluginKit
+      LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks @loader_path/Frameworks"
+      OTHER_SWIFT_FLAGS: "-DXIAOSHIPIN_PLUGIN"
