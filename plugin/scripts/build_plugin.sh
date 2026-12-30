@@ -5,13 +5,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 xcodegen generate
+set +e
 xcodebuild build \
   -project XiaoShiPinPlugin.xcodeproj \
   -scheme XiaoShiPinPlugin \
   -sdk iphoneos -arch arm64 \
   -configuration Release \
   -derivedDataPath build/DerivedData \
-  CODE_SIGNING_ALLOWED=NO
+  CODE_SIGNING_ALLOWED=NO > build.log 2>&1
+RC=$?
+set -e
+tail -50 build.log
+if [ $RC -ne 0 ]; then
+  grep -E "error:|BUILD FAILED|The following build commands failed" build.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+  exit $RC
+fi
 
 FW="build/DerivedData/Build/Products/Release-iphoneos/XiaoShiPinPlugin.framework"
 test -d "$FW" || { echo "FAIL: framework not found: $FW"; exit 1; }
