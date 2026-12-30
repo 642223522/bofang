@@ -137,6 +137,56 @@ private final class StreamChunkClock: @unchecked Sendable {
 /// 不进重试/熔断（调用方按普通上游失败走：头已发则断连，未发则 502）。
 private struct StreamBodyTimeoutError: Error {}
 
+/// 代理上游最终失败账（seek-404 修复轮）：.proxy 模式下 resourceLoader
+/// 为 nil，loader 那本 _failuresByURL 不存在——ViewModel 持有一本这个，
+/// 代理经 upstreamFailureHandler 同步记进来，markFailed 与 loader 快照
+/// 同等查（errorLog 回环 URI / failedURL 双 key，与 loader 侧同款）。
+/// 独立成类而非 ViewModel 的字典：回调在代理 fetch Task 上同步调，
+/// ViewModel 是 @MainActor，同步回调进不去；账本自己带锁、任意线程可调，
+/// 回调闭包直接捕获账本（不捕获 ViewModel，无环）。上限 64 条 FIFO，
+/// 与 loader 账本同规矩；换线时 ViewModel 调 clear() 整本清掉。
+final class ProxyFailureLedger {
+    private let lock = NSLock()
+    private var failuresByURL: [String: HLSResourceLoader.PlaybackFailureSnapshot] = [:]
+    private var failureURLOrder: [String] = []
+
+    /// 记一次最终失败（upstreamFailureHandler 回调；任意线程可调）。
+    func record(stage: PlaybackFailureStage, statusCode: Int, upstreamURL: URL, loopbackURL: URL?) {
+        let snapshot = HLSResourceLoader.PlaybackFailureSnapshot(stage: stage, statusCode: statusCode, url: upstreamURL)
+        lock.lock()
+        defer { lock.unlock() }
+        var keys = [upstreamURL.absoluteString]
+        if let loopbackURL, loopbackURL.absoluteString != upstreamURL.absoluteString {
+            keys.append(loopbackURL.absoluteString)
+        }
+        for key in keys {
+            failuresByURL[key] = snapshot
+            failureURLOrder.removeAll(where: { $0 == key })
+            failureURLOrder.append(key)
+        }
+        while failureURLOrder.count > 64 {
+            let oldest = failureURLOrder.removeFirst()
+            failuresByURL.removeValue(forKey: oldest)
+        }
+    }
+
+    /// 按失败 URL 查账（markFailed 用；查不到返回 nil，不借“最近一次”
+    /// ——与 loader 账本 R6-1 同规矩）。
+    func snapshot(for url: URL) -> HLSResourceLoader.PlaybackFailureSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failuresByURL[url.absoluteString]
+    }
+
+    /// 换线清账：上一条线的代理失败不带到下一条线。
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        failuresByURL.removeAll()
+        failureURLOrder.removeAll()
+    }
+}
+
 final class LoopbackProxyServer: NSObject {
 
     /// 单个响应可缓存的上限（播单/密钥/小分片都在内；超了只流式转发、不缓存）。
@@ -215,9 +265,24 @@ final class LoopbackProxyServer: NSObject {
     /// refreshHandler（item 5 B-tier）：代理层 403 刷新回调（ViewModel 的
     /// proxyRefreshHandler：旧上游 URL + 分片 media-sequence → 新上游 URL
     /// 或 nil）。nil = 不刷新。
+    /// upstreamFailureHandler（seek-404 修复轮）：上游最终失败（刷新也救不回
+    /// 的 401/403/404/410）时同步回调（分层、状态码、上游 URL、回环 URL），
+    /// 供拥有者记进 markFailed 查的那本失败账本——以前代理侧 404 不进账本，
+    /// markFailed 按 errorLog 的回环 URI 查不到码，404 快切开不了。
+    /// 回调在 fetch Task 上同步调、不持 stateLock；实现方必须自己线程安全
+    /// （loader 的 recordFailure / ViewModel 的锁字典都是），且不得回调用
+    /// 代理。nil = 不记（旧行为）。
     private let cookieScope: String?
     private let playlistCache: PlaylistTextCache?
     private let refreshHandler: ((URL, Int?) async -> URL?)?
+    private let upstreamFailureHandler: ((PlaybackFailureStage, Int, URL, URL?) -> Void)?
+    /// 这条线有没有配凭据头（Referer/Cookie 任一非空）：404/410 刷新门控用。
+    /// 默认浏览器头里没有这两项（NetConstants.defaultBrowserHeaders 只有
+    /// UA/Accept/Accept-Language），所以 headers 里出现即线级配置——
+    /// Referer 门控的站（pornhub 分片无 Referer 回 404）与签名过期回 404
+    /// 的 CDN 都在这一类；没配凭据头的线 404 多半是源真没了（缺号/死分片），
+    /// 刷新只会白烧一次重铸，不刷、直接把 404 交给 AVPlayer 走快切。
+    private let hasCredentialHeaders: Bool
     /// item 14：首帧区间缓存（MP4 入口经代理时，预取的 moov/首关键帧区间）。
     private let rangeCache = RangeIntervalCache()
     /// item 5 B-tier：分片 token → media-sequence 序号（改写播单时记；
@@ -234,11 +299,16 @@ final class LoopbackProxyServer: NSObject {
     private var prefetchedEntryURLs: Set<String> = []
     private var firstFramePrefetchTask: Task<Void, Never>?
 
-    init(headers: [String: String], cookieScope: String? = nil, playlistCache: PlaylistTextCache? = nil, refreshHandler: ((URL, Int?) async -> URL?)? = nil) {
+    init(headers: [String: String], cookieScope: String? = nil, playlistCache: PlaylistTextCache? = nil, refreshHandler: ((URL, Int?) async -> URL?)? = nil, upstreamFailureHandler: ((PlaybackFailureStage, Int, URL, URL?) -> Void)? = nil) {
         self.headers = headers
         self.cookieScope = cookieScope
         self.playlistCache = playlistCache
         self.refreshHandler = refreshHandler
+        self.upstreamFailureHandler = upstreamFailureHandler
+        self.hasCredentialHeaders = headers.contains { key, value in
+            let lower = key.lowercased()
+            return (lower == "referer" || lower == "cookie") && !value.isEmpty
+        }
         super.init()
     }
 
@@ -548,6 +618,61 @@ final class LoopbackProxyServer: NSObject {
         ))
     }
 
+    /// 这个上游状态值不值得在代理层刷新一次再重试（seek-404 修复轮）：
+    /// - 401/403：原有行为，照刷（签名/授权过期，现铸新地址能救）。
+    /// - 404/410：只对配了凭据头的线刷（hasCredentialHeaders）——Referer
+    ///   门控回 404、签名过期回 404 的站现铸能救；没配凭据头的线 404
+    ///   多半是源真没了，刷了白烧重铸，还把 404 晚交 AVPlayer 最多 20 秒
+    ///   （handler 竞速上限），seek 卡住的体感更差。
+    /// - .key 永不刷（密钥刷新在拦截器，双刷新烧 token，原有规矩）。
+    /// 一次性上限不在这里判：调用方查 context.refreshUsed，协调器查
+    /// refreshedUpstreams（每上游一次）。
+    private func shouldRefreshUpstream(statusCode: Int, kind: BookKind) -> Bool {
+        guard kind != .key else { return false }
+        switch statusCode {
+        case 401, 403:
+            return true
+        case 404, 410:
+            return hasCredentialHeaders
+        default:
+            return false
+        }
+    }
+
+    /// 上游最终失败记账（seek-404 修复轮）：刷新救不回（或根本不刷）的
+    /// 401/403/404/410 同步报给拥有者，记进 markFailed 查的失败账本。
+    /// 只记这四个码——其余非 2xx（429/5xx）是瞬态，记进去会让后来的
+    /// 无关失败借到陈旧码误走快切/重铸。回环 URL 一并给：AVPlayer 的
+    /// errorLog URI 是回环地址，账本必须能按它查到（以前查不到正是
+    /// 缺口所在）；上游 URL 也给，snapshot.url 的 host 供 P 通道探墙。
+    /// 调用时不持 stateLock（拼回环 URL 的锁在 helper 里短暂拿、放掉
+    /// 才回调），回调方不得回调用代理。
+    private func recordUpstreamFailureIfNeeded(mapping: ProxyMapping, statusCode: Int) {
+        guard let handler = upstreamFailureHandler else { return }
+        guard statusCode == 401 || statusCode == 403
+                || statusCode == 404 || statusCode == 410 else { return }
+        let stage: PlaybackFailureStage
+        switch mapping.kind {
+        case .playlist, .variant:
+            stage = .playlistFetch
+        case .key:
+            stage = .keyFetch
+        case .segment, .map:
+            stage = .segmentFetch
+        }
+        handler(stage, statusCode, mapping.upstream, loopbackURL(forToken: mapping.token))
+    }
+
+    /// 已注册 token 当前的回环 URL（失败记账用；与 loopbackURL(for:kind:)
+    /// 同款拼法，但不注册新映射、不记期望账本）。监听没起（boundPort=0）
+    /// 时拼不出，返回 nil——记账方只按上游 URL 记，不误记错地址。
+    private func loopbackURL(forToken token: String) -> URL? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard boundPort > 0 else { return nil }
+        return URL(string: "http://127.0.0.1:\(boundPort)/\(sessionToken)/\(token)")
+    }
+
     // MARK: - 连接处理
 
     private func trackConnection(_ connection: NWConnection) {
@@ -811,12 +936,13 @@ final class LoopbackProxyServer: NSObject {
             // item 5 B-tier：上游 403/401 时在代理层内刷新一次再重试——
             // 头还没发，刷新后重试的响应才是 AVPlayer 看到的第一个头。
             // .key 不走这里（密钥 403 的刷新在拦截器；双刷新会烧 token）。
-            // 403 体是小错误页：先排空（上限 256KB，超了就断——错误页不会
+            // seek-404 修复轮：404/410 也刷，但只对配了凭据头的线
+            //（shouldRefreshUpstream 门控，理由见该函数注释）。
+            // 错误体是小错误页：先排空（上限 256KB，超了就断——错误页不会
             // 这么大）再刷新；排空失败也不影响重试（新拉取与旧流无关）。
-            // 刷新没刷成时 fall through——流已被（部分）排空，但 403 的头
-            // 照发、体空着发，AVPlayer 看到的仍是一次 403，与旧行为一致。
-            if (http.statusCode == 401 || http.statusCode == 403),
-               context.mapping.kind != .key,
+            // 刷新没刷成时 fall through——流已被（部分）排空，但错误头
+            // 照发、体空着发，AVPlayer 看到的仍是原状态码，与旧行为一致。
+            if shouldRefreshUpstream(statusCode: http.statusCode, kind: context.mapping.kind),
                !context.refreshUsed {
                 await drainErrorBody(stream)
                 if let fresh = await refreshUpstreamIfNeeded(for: context.mapping) {
@@ -832,6 +958,10 @@ final class LoopbackProxyServer: NSObject {
                     return
                 }
             }
+            // seek-404 修复轮：走到这里的状态码就是 AVPlayer 即将看到的
+            // 最终状态（刷新没刷成或不值得刷）——发头之前先记账，
+            // markFailed / seek 判定读到的码与 AVPlayer 看到的一致。
+            recordUpstreamFailureIfNeeded(mapping: context.mapping, statusCode: http.statusCode)
             // 定长（206 / 有 Content-Length）走 Content-Length、不写 chunked（P1-1）。
             let contentLength = streamContentLength(for: http)
             context.streamContentLength = contentLength
@@ -984,8 +1114,9 @@ final class LoopbackProxyServer: NSObject {
             // item 5 B-tier：播单/变体上游 403/401 时在代理层内刷新一次再重试——
             // 缓冲模式是收齐后一次发，头还没发，刷新后重试的响应才是
             // AVPlayer 看到的第一个响应。.key 不走这里（密钥刷新在拦截器）。
-            if (http.statusCode == 401 || http.statusCode == 403),
-               context.mapping.kind != .key,
+            // seek-404 修复轮：404/410 同流式路，只对配了凭据头的线刷
+            //（shouldRefreshUpstream 门控）。
+            if shouldRefreshUpstream(statusCode: http.statusCode, kind: context.mapping.kind),
                !context.refreshUsed,
                let fresh = await refreshUpstreamIfNeeded(for: context.mapping) {
                 context.refreshUsed = true
@@ -1002,6 +1133,10 @@ final class LoopbackProxyServer: NSObject {
             // 上游非 2xx：不改写，原样把状态与 body 交给 AVPlayer 和等候者
             //（账本记 rejectedUpstream）。旧逻辑主连接拿真 403、等候者却拿 502。
             guard (200...299).contains(http.statusCode) else {
+                // seek-404 修复轮：最终失败先记账再发（同流式路；.key 的
+                // 401/403/404 也记——密钥层失败码进账本供 markFailed 分层，
+                // 只是不走上面的刷新）。
+                recordUpstreamFailureIfNeeded(mapping: context.mapping, statusCode: http.statusCode)
                 recordActual(mapping: context.mapping, status: http.statusCode, bytes: data.count, servedFromCache: false)
                 let non2xx = CachedResponse(
                     status: http.statusCode,
@@ -1604,8 +1739,9 @@ final class LoopbackProxyServer: NSObject {
         }
     }
 
-    /// 上游 403/401 时的代理层内刷新（F20：被动 403 与主动刷新共用同一个
-    /// 协调器——单 token 单飞、handler 调用 20 秒超时、应用时验世代）。
+    /// 上游 403/401（及凭据线 404/410，seek-404 修复轮）时的代理层内刷新
+    ///（F20：被动刷新与主动刷新共用同一个协调器——单 token 单飞、
+    /// handler 调用 20 秒超时、应用时验世代）。
     /// - 去重：同一 token 同一上游只刷一次（进行中的刷新 Task 共用；
     ///   已刷过的旧上游不再刷——refreshedUpstreams 记旧上游 URL，
     ///   只有映射的上游变了之后才允许再刷）。

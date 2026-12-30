@@ -439,8 +439,9 @@ private final class HostChannel {
     /// WebView（overlay + 关闭按钮）让用户点 Turnstile；用户点关闭、
     /// 任务取消或总上限 timeout 到 → 返回 false。通关返回 true。
     /// 暖机/通关失败不抛错（返回 false，让协调器按失败处理，不在这里循环）。
-    /// 超时账从进函数就开始算（导航可能吃掉 30 秒，轮询不能再拿满 60 秒——
-    /// 否则 60 秒上限实际是 90 秒）；导航只拿剩余时间。
+    /// 超时账从进函数就开始算（导航与轮询并行、共用一个绝对 deadline，
+    /// 60 秒上限就是 60 秒）；overlay 在 interactiveAfter 准时亮，
+    /// 不等导航 didFinish（2026-12-30，见函数内并行导航注释）。
     /// 成功判定是语言无关的：仓里有有效 cf_clearance，且挑战 DOM 标记消失
     /// （#challenge-form / _cf_chl_opt / _cf_chl_ctx）；只认英文标题会漏
     /// 本地化挑战页（zh-Hant 等），只认“有未过期 cookie”会把 stale cookie
@@ -451,6 +452,10 @@ private final class HostChannel {
     /// 页能正常打开；硬要求值变会把这种真通关判成失败）。
     func clearChallenge(warmupURL: URL, timeout: TimeInterval, interactiveAfter: TimeInterval) async -> Bool {
         if isClosed { return false }
+        // 与 runFetch 同款：通关前重挂窗口。通道若在无 keyWindow 时建成，
+        // WebView 一直没挂上，挑战 JS 会被节流，12 秒交互层亮出前全是白等；
+        // attachToWindow 有 superview 守卫，已挂上时是空操作。
+        attachToWindow()
         isClearing = true
         defer { isClearing = false }
         challengeDismissed = false
@@ -458,10 +463,37 @@ private final class HostChannel {
         let start = Date()
         let deadline = start.addingTimeInterval(timeout)
         let interactiveDeadline = start.addingTimeInterval(interactiveAfter)
-        // 导航（失败也不直接 return——挑战页导航本身可能算“完成”，
-        // 且页面可能已在加载；继续轮询，超时再判失败）。导航只拿剩余时间。
-        let navTimeout = max(0, min(deadline.timeIntervalSinceNow, 30))
-        _ = try? await navigate(to: warmupURL, timeout: navTimeout)
+        // 导航与轮询并行（2026-12-30 交互窗口修复）：旧写法先 await
+        // navigate 等 didFinish（上限 30 秒）才开始轮询——挑战页长轮询
+        // 不 didFinish、或通关后 JS 跳转换了 WKNavigation（didFinish
+        // 被 F4 的 ID 比对丢弃）时，overlay 要等满 30 秒才亮，用户
+        // 点击窗口被导航等待吃掉。现在导航跑在独立任务里，轮询立刻
+        // 开始，overlay 在 interactiveAfter（约 12 秒）准时亮。
+        // 导航任务拿满剩余时间（不再单独 cap 30 秒）：它全程持有导航
+        // 锁，别的导航不能在通关中途把 WebView 的页顶掉；轮询结束
+        // （通关/关闭/取消/到 deadline）时统一取消它并等它收尾放锁。
+        // 防误判通关：轮询在导航完成前看到的可能是导航前的旧页面
+        // （旧页无挑战标记 + 仓里有未过期 clearance = 假通关），也
+        // 可能是同通道另一个并发导航刚换上的页。导航前给当前页注入
+        // 一次性 token，轮询脚本回报 token 还在不在 + 页面
+        // performance.timeOrigin：token 不在、href 是目标 host（或其
+        // 子/父域，www↔apex 跳转）、且 timeOrigin 不早于本次 load
+        // 开始时刻（250ms 容差给时间戳粒度）= 本次导航的新页 DOM，
+        // 才认 clearance + 无挑战标记。token 注入失败时只认导航完成
+        // 后的判定（旧行为），overlay 时机不受影响。
+        let pageToken = UUID().uuidString
+        let tokenArmed = (try? await evaluateJS(
+            "window.__xspClearToken = \(jsonString(pageToken)); true"
+        )) != nil
+        let navState = ClearChallengeNavState()
+        let navTimeout = max(0, deadline.timeIntervalSinceNow)
+        let navTask = Task { @MainActor [weak self] in
+            guard let self else { navState.finished = true; return }
+            _ = try? await self.navigate(to: warmupURL, timeout: navTimeout) {
+                navState.loadStartedAt = Date()
+            }
+            navState.finished = true
+        }
         var overlayShown = false
         var cleared = false
         defer {
@@ -470,16 +502,29 @@ private final class HostChannel {
         while Date() < deadline {
             // 通道被 LRU 淘汰（teardown）→ 轮询立刻停，别对着已拆的
             // WebView 继续 poll 到 deadline。
-            if Task.isCancelled || challengeDismissed || isClosed { return false }
+            if Task.isCancelled || challengeDismissed || isClosed { break }
             // C8：切到后台就停——12 秒等待里用户切后台时不能再弹 overlay，
             // 也不再对着后台的 WebView 轮询（defer 会收掉已亮的 overlay）。
-            if UIApplication.shared.applicationState == .background { return false }
-            if await isBlockPage() { return false }
-            let hasClearance = await CloudflareWarmup.shared.hasValidClearance(for: host, in: webView)
-            if hasClearance, !(await hasChallengeMarkers()) {
-                CloudflareWarmup.noteClearanceObserved(for: host)
-                cleared = true
-                break
+            if UIApplication.shared.applicationState == .background { break }
+            // 一次脚本拿全轮询要的页面状态（标题/标记/token/href）；
+            // 脚本失败（DOM 还没建好/进程被杀）本轮不判任何结论，
+            // 更不许把“查不到标记”当“没有标记”误判通关。
+            if let page = await clearChallengePageState(token: pageToken) {
+                let isNewPage = navState.finished
+                    || (tokenArmed && !page.tokenPresent
+                        && Self.hostMatches(page.href, channelHost: host)
+                        && navState.loadStartedAt.map {
+                            page.timeOriginMs >= $0.timeIntervalSince1970 * 1000 - 250
+                        } == true)
+                if isNewPage {
+                    if page.isBlockPage { break }
+                    let hasClearance = await CloudflareWarmup.shared.hasValidClearance(for: host, in: webView)
+                    if hasClearance, !page.hasChallengeMarkers {
+                        CloudflareWarmup.noteClearanceObserved(for: host)
+                        cleared = true
+                        break
+                    }
+                }
             }
             if !overlayShown, Date() >= interactiveDeadline {
                 // 只有真正装上了 overlay 才置 true（keyWindow 为 nil 时
@@ -488,23 +533,62 @@ private final class HostChannel {
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
+        // 统一收尾：取消导航任务（stopLoading + 放导航锁）并等它真正
+        // 结束再返回——不留还在跑的导航顶掉下一次取页的页面。
+        // 通关后页面可能还在加载真实内容，停掉不影响已落仓的
+        // clearance；重放/B 取页不靠这个页面。await 的是无结构任务，
+        // 本任务已取消时它也会等导航任务收尾（取消已让它快速结算）。
+        navTask.cancel()
+        _ = await navTask.value
         return cleared
     }
 
-    /// 是不是封禁页（Cloudflare block 页标题 "Attention Required"）：
-    /// 封禁不是挑战，通关解不开，直接判失败。
-    private func isBlockPage() async -> Bool {
-        let title: String = (try? await evaluateJS("document.title") as? String) ?? ""
-        return title.contains("Attention Required")
+    /// clearChallenge 轮询的页面状态（一次 evaluate 拿全）。
+    private struct ClearChallengePageState {
+        var tokenPresent: Bool
+        var isBlockPage: Bool
+        var hasChallengeMarkers: Bool
+        var href: String
+        /// performance.timeOrigin（epoch 毫秒）：这份 DOM 的创建时间，
+        /// 与本次 load 开始时刻比，区分新页与并发导航换上的页。
+        var timeOriginMs: Double
     }
 
-    /// 页上还有没有挑战标记（语言无关）：挑战表单、挑战 JS 对象、
-    /// 或英文挑战标题。任一在 = 还在挑战页。
-    private func hasChallengeMarkers() async -> Bool {
+    /// 读当前页状态；脚本失败/解析失败返回 nil（本轮不判结论）。
+    /// 标记判定与旧 hasChallengeMarkers 同一套（语言无关：挑战表单、
+    /// 挑战 JS 对象、英文挑战标题）；封禁标题与旧 isBlockPage 同款。
+    private func clearChallengePageState(token: String) async -> ClearChallengePageState? {
         let script = """
-        (function(){var t=document.title||'';if(t.indexOf('Just a moment')!==-1)return true;if(document.querySelector('#challenge-form'))return true;if(typeof window._cf_chl_opt!=='undefined')return true;if(typeof window._cf_chl_ctx!=='undefined')return true;return false;})()
+        (function(){var t=document.title||'';return JSON.stringify({token:window.__xspClearToken===\(jsonString(token)),block:t.indexOf('Attention Required')!==-1,markers:(t.indexOf('Just a moment')!==-1||!!document.querySelector('#challenge-form')||typeof window._cf_chl_opt!=='undefined'||typeof window._cf_chl_ctx!=='undefined'),href:location.href,origin:performance.timeOrigin});})()
         """
-        return (try? await evaluateJS(script) as? Bool) ?? false
+        guard let raw = try? await evaluateJS(script) as? String,
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tokenPresent = dict["token"] as? Bool,
+              let isBlockPage = dict["block"] as? Bool,
+              let markers = dict["markers"] as? Bool,
+              let href = dict["href"] as? String,
+              let origin = dict["origin"] as? Double else {
+            return nil
+        }
+        return ClearChallengePageState(
+            tokenPresent: tokenPresent,
+            isBlockPage: isBlockPage,
+            hasChallengeMarkers: markers,
+            href: href,
+            timeOriginMs: origin
+        )
+    }
+
+    /// 当前 href 是不是目标 host 的页（同 host，或子域/父域——
+    /// www↔apex 这类站内跳转不该把真通关挡在门外；无关 host 不认）。
+    private static func hostMatches(_ href: String, channelHost: String) -> Bool {
+        guard let hrefHost = URL(string: href)?.host?.lowercased(), !hrefHost.isEmpty else {
+            return false
+        }
+        return hrefHost == channelHost
+            || hrefHost.hasSuffix("." + channelHost)
+            || channelHost.hasSuffix("." + hrefHost)
     }
 
     /// 亮出交互式验证：全屏 overlay（WebView 全屏放进它）+ 提示条 + 关闭按钮。
@@ -883,7 +967,11 @@ private final class HostChannel {
     /// 待完成的 continuation（锁的持有者一定会回来——delegate 回调或
     /// 超时取消都会让 navigate 返回，defer 一定会放锁；所以
     /// handleProcessTerminated 里绝不碰锁）。
-    private func navigate(to url: URL, timeout: TimeInterval) async throws {
+    /// `onLoadStarted`（2026-12-30 clearChallenge 并行轮询用）：拿到
+    /// 导航锁、真正调 webView.load 之前同步回调一次——调用方据此
+    /// 区分“当前 DOM 是这次导航的新页”还是“别的导航/旧页”
+    ///（见 clearChallenge 的 timeOrigin 判定）。其余调用方不传。
+    private func navigate(to url: URL, timeout: TimeInterval, onLoadStarted: (@MainActor () -> Void)? = nil) async throws {
         try await lockNavigation()
         defer { unlockNavigation() }
         try Task.checkCancellation()
@@ -893,6 +981,7 @@ private final class HostChannel {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<NavigationOutcome, Error>) in
                     self.pendingNavigation = NavigationBox(cont)
+                    onLoadStarted?()
                     // F4：记下 load 返回的 WKNavigation，delegate 回调带的对象
                     // 与它不是同一只时，是超时后迟到的旧回调，直接丢弃。
                     self.pendingNavigationID = self.webView.load(URLRequest(url: url))
@@ -1402,6 +1491,15 @@ private final class OneShot<T> {
 private final class NavigationBox {
     let cont: CheckedContinuation<NavigationOutcome, Error>
     init(_ cont: CheckedContinuation<NavigationOutcome, Error>) { self.cont = cont }
+}
+
+/// clearChallenge 并行导航任务的完成标记（2026-12-30）：导航任务与
+/// 轮询都在 MainActor 上，标记只在 MainActor 上读写，不用加锁。
+@MainActor
+private final class ClearChallengeNavState {
+    var finished = false
+    /// 本次 load 真正开始的时刻（navigate 的 onLoadStarted 回调记）。
+    var loadStartedAt: Date?
 }
 
 /// 导航结果（delegate 完成 continuation 时用）。

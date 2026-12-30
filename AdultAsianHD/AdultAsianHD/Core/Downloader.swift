@@ -31,6 +31,8 @@ struct DownloadTask: Identifiable {
 /// 能下就做、不能下就不做、不强求——失败留中文错误信息。
 @MainActor
 final class Downloader: ObservableObject {
+    /// 进程级单例：插件 UI 关闭重开不丢下载任务列表；独立 App 同样用它。
+    static let shared = Downloader()
 
     @Published private(set) var tasks: [DownloadTask] = []
 
@@ -53,7 +55,7 @@ final class Downloader: ObservableObject {
     private var cancelledTaskIds: Set<UUID> = []
 
     private var downloadsDirectory: URL {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let documents = XiaoShiPinEnv.documentsRoot
         let dir = documents.appendingPathComponent("Downloads", isDirectory: true)
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir

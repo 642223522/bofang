@@ -58,7 +58,7 @@ enum WidgetCrypto {
     /// JS 胶水脚本进程级缓存：install 每次都读盘没必要，读一次缓存起来。
     /// 读不到为 nil（install 直接打日志 return，不注册原语）。
     static let glueScript: String? = {
-        guard let url = Bundle.main.url(forResource: "WidgetCrypto", withExtension: "js.txt") else { return nil }
+        guard let url = XiaoShiPinEnv.resourceBundle.url(forResource: "WidgetCrypto", withExtension: "js.txt") else { return nil }
         return try? String(contentsOf: url, encoding: .utf8)
     }()
 

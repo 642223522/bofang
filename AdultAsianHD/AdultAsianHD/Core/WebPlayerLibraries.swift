@@ -24,7 +24,7 @@ enum WebPlayerLibraries {
     static var dashSource: String? { bundledText(resource: "dash.min", extension: "js.txt") }
 
     private static func bundledText(resource: String, extension ext: String) -> String? {
-        guard let url = Bundle.main.url(forResource: resource, withExtension: ext),
+        guard let url = XiaoShiPinEnv.resourceBundle.url(forResource: resource, withExtension: ext),
               let text = try? String(contentsOf: url, encoding: .utf8),
               !text.isEmpty else { return nil }
         return text

@@ -2395,12 +2395,12 @@ enum WPQueryCapability {
         if let failedAt = memory[key] {
             return Date().timeIntervalSince(failedAt) >= ttl
         }
-        if let stored = UserDefaults.standard.object(forKey: defaultsKey(for: host)) as? Date {
+        if let stored = XiaoShiPinEnv.defaults.object(forKey: defaultsKey(for: host)) as? Date {
             if Date().timeIntervalSince(stored) < ttl {
                 memory[key] = stored
                 return false
             }
-            UserDefaults.standard.removeObject(forKey: defaultsKey(for: host))
+            XiaoShiPinEnv.defaults.removeObject(forKey: defaultsKey(for: host))
         }
         return true
     }
@@ -2411,11 +2411,11 @@ enum WPQueryCapability {
         defer { lock.unlock() }
         if works {
             memory.removeValue(forKey: key)
-            UserDefaults.standard.removeObject(forKey: defaultsKey(for: host))
+            XiaoShiPinEnv.defaults.removeObject(forKey: defaultsKey(for: host))
         } else {
             let now = Date()
             memory[key] = now
-            UserDefaults.standard.set(now, forKey: defaultsKey(for: host))
+            XiaoShiPinEnv.defaults.set(now, forKey: defaultsKey(for: host))
         }
     }
 }

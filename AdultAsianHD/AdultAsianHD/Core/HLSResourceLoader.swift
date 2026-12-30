@@ -681,6 +681,24 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         }
         return nil
     }
+    /// 分片代理上游最终失败记账（seek-404 修复轮）：代理在发错误头给
+    /// AVPlayer 之前同步回调这里，401/403/404/410 记进同一本
+    /// _failuresByURL——以前代理侧失败不进账本，markFailed 按 errorLog
+    /// 的回环 URI 查不到码，404 快切与分层都开不了。
+    /// 双 key 记：上游 URL（与 handle() 的记录/清理同身份，成功加载
+    /// clearFailure 清得掉）+ 回环 URL（errorLog URI 就是它，markFailed
+    /// 按它查）。snapshot.url 恒为上游落点（P 通道探 host 用）。
+    /// 线程：代理 fetch Task 上调，recordFailure 自带 stateLock，
+    /// 调用时不持任何锁（代理侧保证），与 handle() 的记录同规矩。
+    /// 已知取舍：同一分片后来经代理成功（刷新救回）不会清回环 key 的
+    /// 条目（代理只报失败不报成功）——条目留到 LRU 驱逐或同 URL 再失败
+    /// 覆盖；后来真失败时 errorLog URI 指向同一分片，归因仍成立。
+    func recordProxyUpstreamFailure(stage: PlaybackFailureStage, statusCode: Int, upstreamURL: URL, loopbackURL: URL?) {
+        recordFailure(stage: stage, statusCode: statusCode, url: upstreamURL, requestURL: upstreamURL)
+        if let loopbackURL, loopbackURL.absoluteString != upstreamURL.absoluteString {
+            recordFailure(stage: stage, statusCode: statusCode, url: upstreamURL, requestURL: loopbackURL)
+        }
+    }
     var lastFailureStage: PlaybackFailureStage? {
         lastFailureSnapshot?.stage
     }
@@ -2598,7 +2616,12 @@ final class HLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             let task = Task<Bool, Never> { [weak self] in
                 guard let self else { return false }
                 for _ in 0..<2 {
-                    let server = LoopbackProxyServer(headers: self.proxyHeadersForSegments(), cookieScope: self.cookieScope, playlistCache: self.playlistCache, refreshHandler: self.refreshHandler)
+                    // seek-404 修复轮：代理上游最终失败回调记进本 loader 的
+                    // 失败账本（weak self 防 loader↔代理环：loader 强持有
+                    // segmentProxy，回调强捕获 loader 就成环、永不释放）。
+                    let server = LoopbackProxyServer(headers: self.proxyHeadersForSegments(), cookieScope: self.cookieScope, playlistCache: self.playlistCache, refreshHandler: self.refreshHandler, upstreamFailureHandler: { [weak self] stage, statusCode, upstreamURL, loopbackURL in
+                        self?.recordProxyUpstreamFailure(stage: stage, statusCode: statusCode, upstreamURL: upstreamURL, loopbackURL: loopbackURL)
+                    })
                     self.stateLock.withLock { self.segmentProxy = server }
                     server.start { _ in }
                     if await server.waitUntilReady(timeout: 3) { return true }

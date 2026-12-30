@@ -50,7 +50,7 @@ final class CFLearnedModeStore {
         defaults.set(generation, forKey: networkGenerationKey)
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = XiaoShiPinEnv.defaults) {
         self.defaults = defaults
         validateAppVersionLocked()
     }
@@ -223,10 +223,7 @@ final class CFLearnedModeStore {
 
     /// 当前版本标识（shortVersion + build 都算；任一变了老结论就作废）。
     private var currentAppVersion: String {
-        let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = info?["CFBundleVersion"] as? String ?? "?"
-        return "\(short) (\(build))"
+        XiaoShiPinEnv.versionText
     }
 
     /// 锁内调用：版本变了就 bump 代键；mode(for:) 读键时对代，

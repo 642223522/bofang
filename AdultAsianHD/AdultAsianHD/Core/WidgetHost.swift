@@ -84,12 +84,12 @@ final class WidgetHost: @unchecked Sendable {
     /// Widget.html 的两个 .txt 资源（cheerio bundle + 胶水）：每进程只读一次盘，
     /// __fwEnsureCheerio / 胶水加载时直接取缓存（读不到就是 nil，按“不可用”走）。
     private static let cheerioBundle: String? = {
-        guard let url = Bundle.main.url(forResource: "cheerio.min", withExtension: "js.txt"),
+        guard let url = XiaoShiPinEnv.resourceBundle.url(forResource: "cheerio.min", withExtension: "js.txt"),
               let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else { return nil }
         return text
     }()
     private static let widgetHTMLGlue: String? = {
-        guard let url = Bundle.main.url(forResource: "WidgetHTML", withExtension: "js.txt"),
+        guard let url = XiaoShiPinEnv.resourceBundle.url(forResource: "WidgetHTML", withExtension: "js.txt"),
               let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else { return nil }
         return text
     }()
@@ -135,6 +135,21 @@ final class WidgetHost: @unchecked Sendable {
         static let httpMaxSeconds: TimeInterval = 25
         /// options.timeout 的启发式分界：> 120 当毫秒，否则当秒。
         static let timeoutMillisThreshold: Double = 120
+        /// CF 交互窗口延长（2026-12-30 修复）：分类器确认挑战且进通关时，
+        /// fetchHTTP 死线重装为 挑战确认时刻 + 通关上限
+        /// （CFSessionCoordinator.clearingTimeout，60 秒，含 12 秒后亮出的
+        /// 交互层）+ 通关后收尾余量。收尾余量 = 本次模块 timeout（重放 /
+        /// B 取页各拿一份模块 timeout）+ B canary 的 12 秒
+        /// （CFSessionCoordinator.runBrowserCanary 的 fetch timeout）。
+        /// 同一次 fetchHTTP 内第二次确认挑战（B 里再被挑战）可再延长，
+        /// 但绝不超过单绝对上限：首次确认 + 2×通关上限 + 收尾余量——
+        /// 不是无界延长。正常请求（没确认挑战）死线就是模块 timeout，
+        /// 一秒不延。
+        static let cfCanaryReserveSeconds: TimeInterval = 12
+        /// awaitPromise 在 fetchHTTP 延长死线之后再留的收尾余量（秒）：
+        /// 通关后模块还要解析/返回（或紧接着发一个正常请求），
+        /// 只延到 fetch 死线会把刚通关的模块调用在返回前掐掉。
+        static let cfPromiseReserveSeconds: TimeInterval = 15
     }
 
     // MARK: - 初始化
@@ -372,9 +387,9 @@ final class WidgetHost: @unchecked Sendable {
     /// 按前缀删 UserDefaults 键（导入校验临时命名空间清理用；只清给定的
     /// 临时前缀，调用方保证不传真实模块前缀）。
     private static func clearUserDefaultsKeys(withPrefix prefix: String) {
-        let keys = UserDefaults.standard.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) }
+        let keys = XiaoShiPinEnv.defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) }
         for key in keys {
-            UserDefaults.standard.removeObject(forKey: key)
+            XiaoShiPinEnv.defaults.removeObject(forKey: key)
         }
     }
 
@@ -508,25 +523,25 @@ final class WidgetHost: @unchecked Sendable {
             guard let context else {
                 fatalError("WidgetHost: JSContext 已释放")
             }
-            if let value = UserDefaults.standard.string(forKey: storagePrefix() + key) {
+            if let value = XiaoShiPinEnv.defaults.string(forKey: storagePrefix() + key) {
                 return JSValue(object: value, in: context)!
             }
             return JSValue(nullIn: context)!
         }
         let storageSet: @convention(block) (String, JSValue) -> Void = { key, value in
-            UserDefaults.standard.set(value.toString(), forKey: storagePrefix() + key)
+            XiaoShiPinEnv.defaults.set(value.toString(), forKey: storagePrefix() + key)
         }
         // Widget.storage.remove(key) / clear()：与 get/set 同一套按模块隔离的前缀。
         // clear 只清本模块 fw.storage.<moduleId>. 前缀的 key，不动 localStorage（前缀不同）、
         // 不动别家模块的 key、不动别的 key。
         let clearKeysWithPrefix: (String) -> Void = { prefix in
-            let keys = UserDefaults.standard.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) }
+            let keys = XiaoShiPinEnv.defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) }
             for key in keys {
-                UserDefaults.standard.removeObject(forKey: key)
+                XiaoShiPinEnv.defaults.removeObject(forKey: key)
             }
         }
         let storageRemove: @convention(block) (String) -> Void = { key in
-            UserDefaults.standard.removeObject(forKey: storagePrefix() + key)
+            XiaoShiPinEnv.defaults.removeObject(forKey: storagePrefix() + key)
         }
         let storageClear: @convention(block) () -> Void = {
             // P2-4：顶层求值期 id 还没定（空串）时不执行——空前缀
@@ -550,16 +565,16 @@ final class WidgetHost: @unchecked Sendable {
             guard let context else {
                 fatalError("WidgetHost: JSContext 已释放")
             }
-            if let value = UserDefaults.standard.string(forKey: localStoragePrefix() + key) {
+            if let value = XiaoShiPinEnv.defaults.string(forKey: localStoragePrefix() + key) {
                 return JSValue(object: value, in: context)!
             }
             return JSValue(nullIn: context)!
         }
         let localStorageSetItem: @convention(block) (String, JSValue) -> Void = { key, value in
-            UserDefaults.standard.set(value.toString(), forKey: localStoragePrefix() + key)
+            XiaoShiPinEnv.defaults.set(value.toString(), forKey: localStoragePrefix() + key)
         }
         let localStorageRemoveItem: @convention(block) (String) -> Void = { key in
-            UserDefaults.standard.removeObject(forKey: localStoragePrefix() + key)
+            XiaoShiPinEnv.defaults.removeObject(forKey: localStoragePrefix() + key)
         }
         let localStorageClear: @convention(block) () -> Void = {
             // P2-4：与 Widget.storage.clear 同款，id 为空时不执行。
@@ -2052,8 +2067,23 @@ final class WidgetHost: @unchecked Sendable {
         // URLSession/WebView 操作各有自身超时，取消后收敛。超时错误不是
         // CFSessionError，下面 catch 不接、直接出 fetchHTTP，不回退——
         // 剩余时间本就约 0，回退也跑不起来。
+        // CF 交互窗口修复（2026-12-30）：死线原样等于模块 timeout
+        // （默认 12 秒）时，通关在原生首试之后才开始，12 秒交互层还没
+        // 亮出死线就先到——任务组取消协调器、最后等候者取消共享通关、
+        // overlay 被拆，用户点击窗口约等于 0。修法：协调器确认挑战且
+        // 进通关时回调 onChallengeConfirmed，死线重装为
+        // 确认时刻 + 通关上限（60 秒）+ 收尾余量（模块 timeout +
+        // canary 12 秒，见 WidgetTimeoutBudget）；同请求第二次确认可
+        // 再延，但不超过首次确认 + 2×通关上限 + 收尾余量的单绝对上限
+        //（CFExtensibleDeadline 守）。没确认挑战的正常请求死线不变。
+        // 同步把延长登记到 CFInteractiveExtensionRegistry（按模块 id），
+        // awaitPromise 的 30 秒窗口据此延长——只延 fetchHTTP 不延模块
+        // 调用窗口的话，列表/分类/搜索仍会在用户点完之前先报
+        // “模块 30 秒没返回”。注意 loadResource 的宿主 20 秒备线死线
+        // （Playback）不在这条链上：流解析路径仍被 20 秒截断，
+        // 本修复覆盖列表/分类/搜索/详情等模块调用，备线见报告说明。
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(timeout))
+        let deadlineBox = CFExtensibleDeadline(clock.now.advanced(by: .seconds(timeout)))
         let (raw, response): (Data, URLResponse)
         do {
             (raw, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
@@ -2061,7 +2091,19 @@ final class WidgetHost: @unchecked Sendable {
                     try await CFSessionCoordinator.shared.execute(
                         request: request,
                         topLevelSite: CFSessionCoordinator.shared.topLevelSite(forModule: cookieScope),
-                        warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope)
+                        warmupURL: CFSessionCoordinator.shared.warmupURL(forModule: cookieScope),
+                        onChallengeConfirmed: {
+                            let extended = deadlineBox.noteChallengeConfirmed(
+                                now: ContinuousClock().now,
+                                clearingSeconds: CFSessionCoordinator.clearingTimeout,
+                                reserveSeconds: timeout + WidgetTimeoutBudget.cfCanaryReserveSeconds
+                            )
+                            if let cookieScope, !cookieScope.isEmpty {
+                                CFInteractiveExtensionRegistry.shared.noteChallengeConfirmed(
+                                    moduleID: cookieScope, until: extended
+                                )
+                            }
+                        }
                     ) { req in
                         try await DiagnosticHTTPClient.shared.data(
                             for: req,
@@ -2074,7 +2116,18 @@ final class WidgetHost: @unchecked Sendable {
                     }
                 }
                 group.addTask {
-                    try await Task.sleep(until: deadline, clock: .continuous)
+                    // 睡到当前死线；醒来死线已被挑战确认延长就接着睡到
+                    // 新死线（延长只发生有限次，不忙等）。取消照常抛
+                    // CancellationError（execute 先完成时 group.cancelAll）。
+                    while true {
+                        let current = deadlineBox.current()
+                        try await Task.sleep(until: current, clock: .continuous)
+                        if ContinuousClock().now >= deadlineBox.current() {
+                            throw URLError(.timedOut)
+                        }
+                    }
+                    // 不可达（while true 只靠 throw/取消退出）：留给不认
+                    // “while true 不返回”的编译器 flow 检查兜底。
                     throw URLError(.timedOut)
                 }
                 guard let result = try await group.next() else {
@@ -2101,7 +2154,7 @@ final class WidgetHost: @unchecked Sendable {
                   request.httpBodyStream == nil else {
                 throw cfError
             }
-            let remaining = clock.now.duration(to: deadline)
+            let remaining = clock.now.duration(to: deadlineBox.current())
             guard remaining > .zero else {
                 throw cfError
             }
@@ -3219,12 +3272,50 @@ final class WidgetHost: @unchecked Sendable {
     /// 超时后任务组 cancel 会一路传进 awaitPromiseRaw 的取消处理，
     /// JS 侧的等待随即收尾，不再空转占着连接池（旧逻辑：超时只 throw，
     /// continuation 没人 resume，JS 的 fetch 还在后台跑）。
+    /// CF 交互窗口修复（2026-12-30）：本模块的 fetchHTTP 确认挑战并
+    /// 延长死线时，登记表里有延长时刻——30 秒窗口据此延长到
+    /// fetch 延长死线 + 收尾余量（cfPromiseReserveSeconds），否则用户
+    /// 还在交互层点验证，模块调用先报“30 秒没返回”、列表白等。
+    /// 没确认挑战的模块调用窗口一秒不延。单绝对上限：
+    /// 调用开始 + 30 秒 + 2×通关上限（120 秒）+ http 上限（25 秒）+
+    /// canary 余量（12 秒）+ 收尾余量（15 秒）——登记表被后续调用
+    /// 续上也不能把这一次调用无界拖下去。登记按模块 id：同模块的
+    /// 并发调用（及紧接着的重试）会一起延长——它们等的是同一次
+    /// 通关/同一个 overlay，延长有界、可接受；别的模块不受影响。
     private func awaitPromise(_ value: JSValue) async throws -> Any {
         let box = JSValueBox(value)
+        let moduleID = meta.id
         return try await withThrowingTaskGroup(of: Any.self) { group in
             group.addTask { try await self.awaitPromiseRaw(box.value) }
             group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(WidgetTimeoutBudget.promiseWindowMs) * 1_000_000)
+                let clock = ContinuousClock()
+                let start = clock.now
+                var deadline = start.advanced(
+                    by: .seconds(Double(WidgetTimeoutBudget.promiseWindowMs) / 1000.0)
+                )
+                let absoluteCap = start.advanced(by: .seconds(
+                    Double(WidgetTimeoutBudget.promiseWindowMs) / 1000.0
+                        + 2 * CFSessionCoordinator.clearingTimeout
+                        + WidgetTimeoutBudget.httpMaxSeconds
+                        + WidgetTimeoutBudget.cfCanaryReserveSeconds
+                        + WidgetTimeoutBudget.cfPromiseReserveSeconds
+                ))
+                while true {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    let now = clock.now
+                    if let extended = CFInteractiveExtensionRegistry.shared.extendedUntil(moduleID: moduleID) {
+                        let candidate = extended.advanced(
+                            by: .seconds(WidgetTimeoutBudget.cfPromiseReserveSeconds)
+                        )
+                        let capped = min(candidate, absoluteCap)
+                        if capped > deadline, capped > now {
+                            deadline = capped
+                            continue
+                        }
+                    }
+                    throw WidgetHostError.callFailed("模块 30 秒没返回，可能是站挂了或网络太慢")
+                }
+                // 不可达（同 fetchHTTP 死线竞速）：flow 检查兜底。
                 throw WidgetHostError.callFailed("模块 30 秒没返回，可能是站挂了或网络太慢")
             }
             guard let result = try await group.next() else {
@@ -3609,6 +3700,89 @@ private final class TimerRegistry: @unchecked Sendable {
             entry.callbackBox.clear()
             entry.work.cancel()
         }
+    }
+}
+
+/// fetchHTTP 的可延长绝对死线（2026-12-30 CF 交互窗口修复）。
+/// 初始死线 = 请求开始 + 模块 timeout；协调器确认挑战且进通关时
+/// noteChallengeConfirmed 把死线重装为 确认时刻 + 通关上限 + 收尾
+/// 余量。第二次确认（B 里再被挑战、再通关一轮）可再延，但单绝对
+/// 上限在首次确认时钉死：首次确认 + 2×通关上限 + 收尾余量——
+/// 延长有界，不是无界。死线只许变晚、不许变早。
+/// @unchecked Sendable：状态全在 NSLock 后，协调器回调与睡眠竞速
+/// 任务跨线程碰它安全（与 HTTPRequestRegistry 同款）。
+private final class CFExtensibleDeadline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var deadline: ContinuousClock.Instant
+    /// 首次确认挑战时钉死的单绝对上限（nil = 还没确认过挑战）。
+    private var absoluteCap: ContinuousClock.Instant?
+
+    init(_ deadline: ContinuousClock.Instant) {
+        self.deadline = deadline
+    }
+
+    func current() -> ContinuousClock.Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        return deadline
+    }
+
+    /// 挑战确认：按上面的账延长死线，返回延长后的死线
+    ///（调用方拿它登记 awaitPromise 的延长时刻）。
+    @discardableResult
+    func noteChallengeConfirmed(
+        now: ContinuousClock.Instant,
+        clearingSeconds: TimeInterval,
+        reserveSeconds: TimeInterval
+    ) -> ContinuousClock.Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        if absoluteCap == nil {
+            absoluteCap = now.advanced(by: .seconds(2 * clearingSeconds + reserveSeconds))
+        }
+        let proposed = now.advanced(by: .seconds(clearingSeconds + reserveSeconds))
+        let capped = min(proposed, absoluteCap!)
+        if capped > deadline {
+            deadline = capped
+        }
+        return deadline
+    }
+}
+
+/// CF 交互延长登记表（2026-12-30）：fetchHTTP 确认挑战延长死线时，
+/// 按模块 id 记下延长后的死线；awaitPromise 的 30 秒窗口到点时查
+/// 这里，决定要不要跟着延长（见 awaitPromise 注释）。过期条目在
+/// 每次读写时顺手清掉，表不会无界长。只记时刻、不记请求内容。
+/// @unchecked Sendable：状态全在 NSLock 后（同上）。
+private final class CFInteractiveExtensionRegistry: @unchecked Sendable {
+    static let shared = CFInteractiveExtensionRegistry()
+
+    private let lock = NSLock()
+    private var extendedUntilByModule: [String: ContinuousClock.Instant] = [:]
+
+    private init() {}
+
+    func noteChallengeConfirmed(moduleID: String, until: ContinuousClock.Instant) {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneExpiredLocked()
+        if let existing = extendedUntilByModule[moduleID], existing >= until {
+            return
+        }
+        extendedUntilByModule[moduleID] = until
+    }
+
+    func extendedUntil(moduleID: String) -> ContinuousClock.Instant? {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneExpiredLocked()
+        return extendedUntilByModule[moduleID]
+    }
+
+    /// 清掉已过期的条目（调用方已持锁）。
+    private func pruneExpiredLocked() {
+        let now = ContinuousClock().now
+        extendedUntilByModule = extendedUntilByModule.filter { $0.value > now }
     }
 }
 

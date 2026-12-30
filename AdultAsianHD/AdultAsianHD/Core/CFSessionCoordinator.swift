@@ -272,10 +272,19 @@ final class CFSessionCoordinator: @unchecked Sendable {
     /// `nativeFetch` 是原生 N 通道调用（DiagnosticHTTPClient.data 的闭包，
     /// @Sendable——单飞 Task 要捕获它；WidgetHost 的闭包只捕获 timeout /
     /// cookieScope，都是 Sendable）；协调器只在“挑战”时介入，顺路一律原样返回。
+    /// `onChallengeConfirmed`（2026-12-30 交互窗口修复）：分类器确认挑战
+    /// 且马上要进通关（revalidateShared）时同步回调一次，让调用方把自己
+    /// 的绝对死线延长到覆盖通关+交互窗口——否则模块默认 12 秒死线在
+    /// 12 秒交互层亮出前就先到，任务组取消一路拆掉 overlay，用户根本
+    /// 没机会点。只在真要通关时调：degraded / 后台 / 风暴冷却直接抛
+    /// needsUser/retryAfterClearance 的路不调（没有交互窗口，不延长）；
+    /// B 通道里被挑战、要重验时同样调。回调在协调器锁外调用，回调里
+    /// 只许做同步记账（延长死线），不许回头调协调器。
     func execute(
         request: URLRequest,
         topLevelSite: String?,
         warmupURL: URL?,
+        onChallengeConfirmed: (@Sendable () -> Void)? = nil,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)
     ) async throws -> (Data, URLResponse) {
         guard !Self.isDisabled else {
@@ -306,7 +315,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
 
         // browser_required：直接走 B（前台才行；后台推迟到前台）。
         if mode == .browserRequired {
-            return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch)
+            return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, onChallengeConfirmed: onChallengeConfirmed, nativeFetch: nativeFetch)
         }
 
         // native_ok 且 clearance 需重验、但 app 在后台：别悄悄走 N——
@@ -389,6 +398,11 @@ final class CFSessionCoordinator: @unchecked Sendable {
         // 走 retryAfterClearance（模块重发时带新流）。
         let mayReplayNatively = (isGETLike || headerConfirmed) && request.httpBodyStream == nil
 
+        // 挑战已确认、马上进通关：先通知调用方延长死线（见 execute 注释）。
+        // joiner 也调——它自己的死线同样要覆盖共享通关的交互窗口，
+        // 否则 joiner 先超时取消、最后一个等候者一走共享任务就被拆。
+        onChallengeConfirmed?()
+
         // 通关 + 验证（同 host 单飞）。
         let outcome = try await revalidateShared(
             host: host, topLevelSite: topLevelSite, warmupURL: warmupURL,
@@ -410,7 +424,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 return (data, response)
             case .goBrowser:
                 if mayReplayNatively {
-                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch)
+                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, onChallengeConfirmed: onChallengeConfirmed, nativeFetch: nativeFetch)
                 }
                 throw CFSessionError.retryAfterClearance(host: host, reason: "已通关，请重新发起")
             case .retryAfterClearance:
@@ -421,7 +435,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
             // 不可重放的 POST 别在这里替模块重发，抛 RetryAfterClearance
             // 让模块自己重新发起——那次是新的请求，走 B 是正常分发，不是重放。
             if mayReplayNatively {
-                return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch)
+                return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, onChallengeConfirmed: onChallengeConfirmed, nativeFetch: nativeFetch)
             }
             throw CFSessionError.retryAfterClearance(host: host, reason: "已通关，请重新发起")
         case .clearedForReissue:
@@ -457,6 +471,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
         host: String,
         topLevelSite: String?,
         warmupURL: URL?,
+        onChallengeConfirmed: (@Sendable () -> Void)? = nil,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
         allowRevalidate: Bool = true,
         mirrorToken: UUID? = nil
@@ -479,6 +494,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
             let output = try await executeViaBrowserInner(
                 request: request, host: host, url: url,
                 topLevelSite: topLevelSite, warmupURL: warmupURL,
+                onChallengeConfirmed: onChallengeConfirmed,
                 nativeFetch: nativeFetch, allowRevalidate: allowRevalidate,
                 mirrorToken: token
             )
@@ -502,6 +518,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
         url: URL,
         topLevelSite: String?,
         warmupURL: URL?,
+        onChallengeConfirmed: (@Sendable () -> Void)? = nil,
         nativeFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
         allowRevalidate: Bool,
         mirrorToken: UUID
@@ -538,6 +555,9 @@ final class CFSessionCoordinator: @unchecked Sendable {
                 // 都用同一个本地值（revalidateShared 与 joiner helper），
                 // 别各算各的，免得又分叉。
                 let mayReplayNatively = (isGETLike || bHeaderConfirmed) && request.httpBodyStream == nil
+                // B 里确认挑战、马上重验：同样先通知调用方延长死线
+                //（allowRevalidate=false 的重试路走不到这里，不延长）。
+                onChallengeConfirmed?()
                 let outcome = try await revalidateShared(
                     host: host, topLevelSite: topLevelSite, warmupURL: warmupURL,
                     originalRequest: request,
@@ -555,12 +575,12 @@ final class CFSessionCoordinator: @unchecked Sendable {
                     case .replayed(let data, let response):
                         return (data, response)
                     case .goBrowser:
-                        return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
+                        return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, onChallengeConfirmed: onChallengeConfirmed, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
                     case .retryAfterClearance:
                         throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
                     }
                 case .browserOnly:
-                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
+                    return try await executeViaBrowser(request: request, host: host, topLevelSite: topLevelSite, warmupURL: warmupURL, onChallengeConfirmed: onChallengeConfirmed, nativeFetch: nativeFetch, allowRevalidate: false, mirrorToken: mirrorToken)
                 case .clearedForReissue:
                     throw CFSessionError.retryAfterClearance(host: host, reason: "浏览器通道被挑战，已通关，请重新发起")
                 case .failed(let challenge, let generation):
@@ -1349,7 +1369,7 @@ final class CFSessionCoordinator: @unchecked Sendable {
     }
 
     private static var isDisabled: Bool {
-        UserDefaults.standard.bool(forKey: disabledDefaultsKey)
+        XiaoShiPinEnv.defaults.bool(forKey: disabledDefaultsKey)
     }
 
     /// 锁内同步执行一段闭包并返回结果（省得每次写 lock/defer）。

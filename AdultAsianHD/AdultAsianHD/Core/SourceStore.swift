@@ -54,12 +54,12 @@ final class SourceStore: ObservableObject, @unchecked Sendable {
     private var isImportingOrSyncing = false
 
     init() {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let documents = XiaoShiPinEnv.documentsRoot
         self.sourcesDirectory = documents.appendingPathComponent("Sources", isDirectory: true)
         self.manifestURL = documents.appendingPathComponent("sources.json")
         self.raceResultsURL = documents.appendingPathComponent("race-results.json")
         try? fileManager.createDirectory(at: sourcesDirectory, withIntermediateDirectories: true)
-        if let timestamp = UserDefaults.standard.object(forKey: lastSyncDefaultsKey) as? TimeInterval {
+        if let timestamp = XiaoShiPinEnv.defaults.object(forKey: lastSyncDefaultsKey) as? TimeInterval {
             self.lastSyncAt = Date(timeIntervalSince1970: timestamp)
         }
         loadManifest()
@@ -390,7 +390,7 @@ final class SourceStore: ObservableObject, @unchecked Sendable {
             let now = Date()
             self.lastSyncAt = now
             self.lastSyncError = firstError
-            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: self.lastSyncDefaultsKey)
+            XiaoShiPinEnv.defaults.set(now.timeIntervalSince1970, forKey: self.lastSyncDefaultsKey)
         }
         return .success(imported)
     }
@@ -902,7 +902,7 @@ enum ImportError: Error, LocalizedError {
 /// 最简单的 Keychain 存取：kSecClassGenericPassword，
 /// service 固定 com.liudehen.xiaoshipin，account 就是 key。
 enum KeychainHelper {
-    private static let service = "com.liudehen.xiaoshipin"
+    private static var service: String { XiaoShiPinEnv.keychainService }
 
     static func save(_ value: String, forKey key: String) {
         guard let data = value.data(using: .utf8) else { return }

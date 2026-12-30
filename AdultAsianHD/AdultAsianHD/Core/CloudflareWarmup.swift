@@ -56,7 +56,7 @@ final class CloudflareWarmup {
         "xspCFClearanceSeenAt." + host.lowercased()
     }
     private static func clearanceSeenAt(for host: String) -> Date? {
-        let t = UserDefaults.standard.double(forKey: clearanceSeenAtKey(for: host))
+        let t = XiaoShiPinEnv.defaults.double(forKey: clearanceSeenAtKey(for: host))
         guard t > 0 else { return nil }
         return Date(timeIntervalSince1970: t)
     }
@@ -67,7 +67,7 @@ final class CloudflareWarmup {
     }
 
     private static func recordClearanceSeen(for host: String) {
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: clearanceSeenAtKey(for: host))
+        XiaoShiPinEnv.defaults.set(Date().timeIntervalSince1970, forKey: clearanceSeenAtKey(for: host))
     }
 
     /// 预热串行队列（item 17⑦）：一次只跑一个预热，多 host 排队——
