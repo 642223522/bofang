@@ -65,8 +65,8 @@ workflows:
           # 图标源图只以 base64 文本进仓（icon-source.jpg.b64），12 张 PNG 在构建机上现切，
           # 不进 GitHub。源图：兔子+熊猫骑小摩托、红字“老司机带带我”（v2.1.1/v2.1.5 用过的图标）。
           ICONSET="AdultAsianHD/AdultAsianHD/Assets.xcassets/AppIcon.appiconset"
-          B64="$ICONSET/icon-source.jpg.b64"
-          JPG="$ICONSET/icon-source.jpg"
+          B64="AdultAsianHD/icon-source.jpg.b64"
+          JPG="/tmp/icon-source.jpg"
           if [ ! -f "$B64" ]; then
             echo "❌ 找不到图标 base64 源：$B64"
             exit 1
@@ -235,3 +235,37 @@ workflows:
           shasum -a 256 "$IPA_NAME"
     artifacts:
       - AdultAsianHD-unsigned.ipa
+
+  plugin-fhgplugin:
+    name: XiaoShiPin Plugin (fhgplugin)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: 27.2
+    # 无 triggering：手动在 Codemagic 页面 Start new build 选本 workflow，
+    # 避免每次 push 与 IPA workflow 抢免费分钟（免费 250 分钟/月，单并发）。
+    scripts:
+      - name: Verify checkout
+        script: |
+          set -eo pipefail
+          git rev-parse HEAD
+          git log --oneline -3
+          xcodebuild -version
+          ls plugin/
+      - name: Install xcodegen
+        script: |
+          set -eo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Build plugin
+        script: |
+          set -eo pipefail
+          # bash 调用绕开网页上传丢执行位的问题；脚本自带门禁
+          # （arm64/入口符号/5 个 .js.txt/0 个 .js/契约层只链接不内嵌）
+          # 并把 error: 行以 ::error:: 外显。
+          bash plugin/scripts/build_plugin.sh
+          ls -lh plugin/dist/
+    artifacts:
+      - plugin/dist/XiaoShiPinPlugin.fhgplugin.zip
