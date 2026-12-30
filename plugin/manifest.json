@@ -1,0 +1,12 @@
+{
+  "apiVersion": 1,
+  "author": "Ichiro",
+  "binaryPath": "XiaoShiPinPlugin.framework/XiaoShiPinPlugin",
+  "details": "小视频播放器扩展：主页/检测/源/我的四 Tab，JS 源导入与码云同步，直链+嵌页双播放器。",
+  "entryClass": "XiaoShiPinPluginEntry",
+  "format": "fhg",
+  "id": "com.liudehen.xiaoshipin.plugin",
+  "minIOSVersion": "17.0",
+  "name": "小视频",
+  "version": "1.0.3"
+}
