@@ -9,7 +9,6 @@ import GnoixPluginKit
 
 // public：导出 _OBJC_CLASS_$_XiaoShiPinPluginEntry 符号（internal 的 @objc 类
 // 符号默认 hidden，nm -gU 看不到）；@_used 防链接器 dead-strip 丢弃入口类。
-@_used
 @objc(XiaoShiPinPluginEntry)
 public final class XiaoShiPinPluginEntry: NSObject, GnoixPluginEntryPoint {
     public static func register() {
